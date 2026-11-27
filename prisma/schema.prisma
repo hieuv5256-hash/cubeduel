@@ -1,0 +1,51 @@
+// d:\Project\cubeduel\prisma\schema.prisma — Prisma SQLite schema / Player & Match ELO persistence
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Player {
+  id         String   @id @default(cuid())
+  clientId   String   @unique
+  username   String
+  elo        Int      @default(1200)
+  wins       Int      @default(0)
+  losses     Int      @default(0)
+  draws      Int      @default(0)
+  bestTimeMs Int?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  matchesAsP1 Match[] @relation("Player1Matches")
+  matchesAsP2 Match[] @relation("Player2Matches")
+}
+
+model Match {
+  id              String   @id @default(cuid())
+  roomCode        String
+  roundNumber     Int      @default(1)
+  scramble        String
+  player1Id       String
+  player2Id       String
+  player1RawMs    Int?
+  player1Penalty  String   @default("NONE")
+  player1FinalMs  Int?
+  player2RawMs    Int?
+  player2Penalty  String   @default("NONE")
+  player2FinalMs  Int?
+  winnerId        String?
+  player1EloBefore Int
+  player1EloAfter  Int
+  player2EloBefore Int
+  player2EloAfter  Int
+  status          String   @default("COMPLETED")
+  createdAt       DateTime @default(now())
+
+  player1 Player @relation("Player1Matches", fields: [player1Id], references: [id])
+  player2 Player @relation("Player2Matches", fields: [player2Id], references: [id])
+}
