@@ -3,7 +3,8 @@
 import http from "node:http";
 import next from "next";
 import { Server as SocketIOServer } from "socket.io";
-import { MatchManager } from "./src/server/matchManager";
+import { MatchManager, setMatchManager } from "./src/server/matchManager";
+import type { CubeState, IntegrityReason, MatchMode } from "./src/lib/types";
 
 const dev =
   process.env.NODE_ENV !== "production" && !process.argv.includes("--prod");
@@ -28,6 +29,7 @@ async function bootstrap(): Promise<void> {
   });
 
   const manager = new MatchManager(io);
+  setMatchManager(manager);
 
   io.on("connection", (socket) => {
     socket.on(
@@ -46,8 +48,8 @@ async function bootstrap(): Promise<void> {
       }
     );
 
-    socket.on("room:create", () => {
-      void manager.createRoom(socket);
+    socket.on("room:create", (payload?: { mode?: MatchMode }) => {
+      void manager.createRoom(socket, payload?.mode ?? "CASUAL");
     });
 
     socket.on("room:join", (payload: { roomCode: string }) => {
@@ -58,13 +60,47 @@ async function bootstrap(): Promise<void> {
       void manager.leaveCurrentRoom(socket, true);
     });
 
-    socket.on("queue:join", () => {
-      void manager.joinQueue(socket);
+    socket.on("queue:join", (payload?: { mode?: MatchMode }) => {
+      void manager.joinQueue(socket, payload?.mode ?? "CASUAL");
     });
 
     socket.on("queue:leave", () => {
       manager.leaveQueue(socket);
     });
+
+    socket.on(
+      "match:verify_scramble",
+      (payload: {
+        roomCode: string;
+        sessionToken: string;
+        scannedCube: CubeState;
+      }) => {
+        manager.handleVerifyScramble(socket, payload);
+      }
+    );
+
+    socket.on(
+      "match:verify_solved",
+      (payload: {
+        roomCode: string;
+        sessionToken: string;
+        scannedCube?: CubeState;
+        abortAsDnf?: boolean;
+      }) => {
+        manager.handleVerifySolved(socket, payload);
+      }
+    );
+
+    socket.on(
+      "match:integrity_violation",
+      (payload: {
+        roomCode: string;
+        sessionToken: string;
+        reason: IntegrityReason;
+      }) => {
+        manager.handleIntegrityViolation(socket, payload);
+      }
+    );
 
     socket.on(
       "match:inspect",

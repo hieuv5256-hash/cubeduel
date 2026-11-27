@@ -1,4 +1,4 @@
-// d:\Project\cubeduel\src\components\DuelArena.tsx — Main CubeDuel client (Lobby, Matchmaking, WCA Timer & ELO)
+// d:\Project\cubeduel\src\components\DuelArena.tsx — Main CubeDuel client (Casual + Ranked Camera Verification, WCA Timer & ELO)
 "use client";
 
 import React, {
@@ -10,25 +10,45 @@ import React, {
 } from "react";
 import { io, type Socket } from "socket.io-client";
 import {
+  AlertTriangle,
+  Camera,
   Check,
   Copy,
+  Eye,
+  Flag,
   Flame,
   History,
   LogOut,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trophy,
   Users,
   Volume2,
   VolumeX,
   Zap,
 } from "lucide-react";
+import {
+  CameraSetupPanel,
+  CubeFaceScanner,
+  MatchEvidenceModal,
+} from "./CameraVerification";
 import { CubeNet } from "./CubeNet";
 import { playBeep, playDoubleBeep } from "@/lib/audio";
-import { formatSolveTime } from "@/lib/cube";
+import {
+  captureJpegDataUrl,
+  loadStoredCalibration,
+  sampleMotionFrame,
+  type CubeCalibrationMap,
+} from "@/lib/cameraVision";
+import { createSolvedCube, formatSolveTime } from "@/lib/cube";
 import type {
+  CubeState,
+  FaceKey,
+  IntegrityReason,
   MatchHistoryItem,
+  MatchMode,
   Penalty,
   PlayerRoundStatus,
   PlayerSummary,
@@ -88,6 +108,11 @@ function statusBadgeMeta(status: PlayerRoundStatus): {
         label: "Waiting",
         className: "bg-zinc-800 text-zinc-300 border-zinc-700",
       };
+    case "VERIFYING_SCRAMBLE":
+      return {
+        label: "Scanning Scramble",
+        className: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+      };
     case "READY":
       return {
         label: "Ready",
@@ -103,12 +128,26 @@ function statusBadgeMeta(status: PlayerRoundStatus): {
         label: "Solving",
         className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
       };
+    case "VERIFYING_SOLVED":
+      return {
+        label: "Verifying Solved",
+        className: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+      };
     case "FINISHED":
       return {
         label: "Finished",
         className: "bg-violet-500/15 text-violet-300 border-violet-500/30",
       };
   }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
 }
 
 export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
@@ -118,6 +157,7 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
   const [player, setPlayer] = useState<PlayerSummary | null>(null);
   const [usernameInput, setUsernameInput] = useState("");
   const [joinCodeInput, setJoinCodeInput] = useState(initialRoomCode ?? "");
+  const [selectedMode, setSelectedMode] = useState<MatchMode>("CASUAL");
   const [queued, setQueued] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -125,6 +165,25 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
   const [roomState, setRoomState] = useState<RoomStatePayload | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+
+  // Ranked camera & verification state
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [cameraLabel, setCameraLabel] = useState<string | null>(null);
+  const [calibration, setCalibration] = useState<CubeCalibrationMap | null>(null);
+  const [showCameraSetup, setShowCameraSetup] = useState(false);
+  const [scanRejection, setScanRejection] = useState<{
+    mismatchedFaces: FaceKey[];
+    message?: string;
+  } | null>(null);
+  const [liveMotionPct, setLiveMotionPct] = useState(0);
+  const [integrityAlert, setIntegrityAlert] = useState<string | null>(null);
+  const [evidenceModalMatch, setEvidenceModalMatch] = useState<{
+    matchId: string;
+    playerNames: Record<string, string>;
+    canReport: boolean;
+    flagged: boolean;
+    flagReason: string | null;
+  } | null>(null);
 
   // Local high-precision timer state
   const [timerMode, setTimerMode] = useState<LocalTimerMode>("IDLE");
@@ -145,12 +204,36 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
   const [matches, setMatches] = useState<MatchHistoryItem[]>([]);
   const [loadingStats, setLoadingStats] = useState(false);
 
-  // Monotonic refs (never stale inside key/pointer handlers)
+  // Monotonic refs (never stale inside key/pointer/visibility handlers)
   const timerModeRef = useRef<LocalTimerMode>("IDLE");
   const roomStateRef = useRef<RoomStatePayload | null>(null);
   const sessionTokenRef = useRef<string | null>(null);
   const playerRef = useRef<PlayerSummary | null>(null);
   const soundEnabledRef = useRef(true);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+
+  const monitorVideoRef = useRef<HTMLVideoElement | null>(null);
+  const motionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prevLumaRef = useRef<Uint8Array | null>(null);
+  const motionSamplesRef = useRef<{ sum: number; count: number; zeroStreak: number }>({
+    sum: 0,
+    count: 0,
+    zeroStreak: 0,
+  });
+  const staticWarningSentRef = useRef(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const evidenceDraftRef = useRef<{
+    preSolveImg: string | null;
+    atStopImg: string | null;
+    postSolveImg: string | null;
+    warnings: string[];
+  }>({
+    preSolveImg: null,
+    atStopImg: null,
+    postSolveImg: null,
+    warnings: [],
+  });
 
   const inspectStartPerfRef = useRef<number>(0);
   const solveStartPerfRef = useRef<number>(0);
@@ -161,6 +244,8 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
   const ignoreKeyUntilUpRef = useRef(false);
   const pointerActiveRef = useRef(false);
   const autoJoinedInitialRef = useRef(false);
+
+  const solvedCubeMemo = useMemo(() => createSolvedCube(), []);
 
   useEffect(() => {
     timerModeRef.current = timerMode;
@@ -182,6 +267,14 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
 
+  useEffect(() => {
+    cameraStreamRef.current = cameraStream;
+  }, [cameraStream]);
+
+  useEffect(() => {
+    setCalibration(loadStoredCalibration());
+  }, []);
+
   const stopLoops = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -192,6 +285,78 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
       holdTimeoutRef.current = null;
     }
   }, []);
+
+  const stopRecorderAndBuildClip = useCallback(async (): Promise<string | null> => {
+    const rec = mediaRecorderRef.current;
+    if (!rec) return null;
+
+    return new Promise((resolve) => {
+      if (rec.state === "inactive") {
+        mediaRecorderRef.current = null;
+        resolve(null);
+        return;
+      }
+      rec.onstop = async () => {
+        mediaRecorderRef.current = null;
+        try {
+          const chunks = recordedChunksRef.current;
+          if (!chunks.length) {
+            resolve(null);
+            return;
+          }
+          // Keep initialization header chunk[0] + tail chunks to cap size ~1.6MB
+          const blob = new Blob(chunks, {
+            type: rec.mimeType || "video/webm",
+          });
+          if (blob.size > 1_700_000) {
+            resolve(null);
+            return;
+          }
+          const dataUrl = await blobToDataUrl(blob);
+          resolve(dataUrl);
+        } catch {
+          resolve(null);
+        }
+      };
+      try {
+        rec.stop();
+      } catch {
+        mediaRecorderRef.current = null;
+        resolve(null);
+      }
+    });
+  }, []);
+
+  const uploadEvidencePayload = useCallback(
+    async (extra: {
+      preSolveImg?: string | null;
+      atStopImg?: string | null;
+      postSolveImg?: string | null;
+      clipDataUrl?: string | null;
+      motionScore?: number | null;
+      warnings?: string[];
+    }) => {
+      const room = roomStateRef.current;
+      const token = sessionTokenRef.current;
+      if (!room || !token || room.mode !== "RANKED") return;
+
+      try {
+        await fetch("/api/evidence", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            roomCode: room.roomCode,
+            matchId: room.matchId ?? undefined,
+            sessionToken: token,
+            ...extra,
+          }),
+        });
+      } catch {
+        // Best-effort upload
+      }
+    },
+    []
+  );
 
   const fetchLobbyStats = useCallback(async () => {
     setLoadingStats(true);
@@ -214,6 +379,17 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
       setLoadingStats(false);
     }
   }, []);
+
+  const handleStreamReady = useCallback(
+    (newStream: MediaStream, label: string) => {
+      if (cameraStreamRef.current && cameraStreamRef.current !== newStream) {
+        cameraStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      setCameraStream(newStream);
+      setCameraLabel(label);
+    },
+    []
+  );
 
   // Connect Socket.io once
   useEffect(() => {
@@ -256,12 +432,15 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
     socket.on("room:left", () => {
       stopLoops();
+      void stopRecorderAndBuildClip();
       setRoomState(null);
       setSessionToken(null);
       setTimerMode("IDLE");
       setOwnFinishedAck(null);
       setDisplayMs(0);
       setHoldHint(null);
+      setScanRejection(null);
+      setIntegrityAlert(null);
       void fetchLobbyStats();
     });
 
@@ -271,6 +450,7 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
     socket.on("match:token", (payload: PrivateRoundTokenPayload) => {
       stopLoops();
+      void stopRecorderAndBuildClip();
       setSessionToken(payload.sessionToken);
       setTimerMode("IDLE");
       setDisplayMs(0);
@@ -279,11 +459,40 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
       setActivePenalty("NONE");
       setOwnFinishedAck(null);
       setHoldHint(null);
+      setScanRejection(null);
+      setIntegrityAlert(null);
       beep8PlayedRef.current = false;
       beep12PlayedRef.current = false;
       ignoreKeyUntilUpRef.current = false;
       pointerActiveRef.current = false;
+      staticWarningSentRef.current = false;
+      motionSamplesRef.current = { sum: 0, count: 0, zeroStreak: 0 };
+      evidenceDraftRef.current = {
+        preSolveImg: null,
+        atStopImg: null,
+        postSolveImg: null,
+        warnings: [],
+      };
     });
+
+    socket.on("match:scramble_verified", () => {
+      setScanRejection(null);
+      setErrorMsg(null);
+    });
+
+    socket.on(
+      "match:scramble_rejected",
+      (payload: { mismatchedFaces: FaceKey[]; message?: string }) => {
+        setScanRejection(payload);
+      }
+    );
+
+    socket.on(
+      "match:solved_rejected",
+      (payload: { mismatchedFaces: FaceKey[]; message?: string }) => {
+        setScanRejection(payload);
+      }
+    );
 
     socket.on("match:solve_started", (ack: SolveStartedAck) => {
       setActivePenalty(ack.penalty);
@@ -297,6 +506,7 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
         setDisplayMs(ack.rawTimeMs);
       }
       setActivePenalty(ack.penalty);
+      setScanRejection(null);
     });
 
     socket.on("room:state", (nextRoom: RoomStatePayload) => {
@@ -315,9 +525,11 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
     return () => {
       stopLoops();
+      void stopRecorderAndBuildClip();
+      cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
       socket.disconnect();
     };
-  }, [fetchLobbyStats, initialRoomCode, stopLoops]);
+  }, [fetchLobbyStats, initialRoomCode, stopLoops, stopRecorderAndBuildClip]);
 
   const selfParticipant = useMemo(() => {
     if (!roomState || !player) return null;
@@ -328,6 +540,138 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
     if (!roomState || !player) return null;
     return roomState.participants.find((p) => p.playerId !== player.id) ?? null;
   }, [roomState, player]);
+
+  // Attach live camera stream to the Ranked PIP monitor when timer is active
+  useEffect(() => {
+    const v = monitorVideoRef.current;
+    if (!v || !cameraStream) return;
+    if (v.srcObject !== cameraStream) {
+      v.srcObject = cameraStream;
+      void v.play().catch(() => {});
+    }
+  }, [cameraStream, roomState?.mode, selfParticipant?.status]);
+
+  // Trigger hard DNF integrity violation helper
+  const reportViolation = useCallback(
+    (reason: IntegrityReason, humanMsg: string) => {
+      const room = roomStateRef.current;
+      const token = sessionTokenRef.current;
+      if (!room || !token || room.mode !== "RANKED" || room.phase !== "ACTIVE") {
+        return;
+      }
+
+      if (!evidenceDraftRef.current.warnings.includes(reason)) {
+        evidenceDraftRef.current.warnings.push(reason);
+      }
+      setIntegrityAlert(humanMsg);
+      if (reason !== "STATIC_FRAME_WARNING") {
+        stopLoops();
+        setTimerMode("FINISHED");
+        timerModeRef.current = "FINISHED";
+      }
+
+      socketRef.current?.emit("match:integrity_violation", {
+        roomCode: room.roomCode,
+        sessionToken: token,
+        reason,
+      });
+    },
+    [stopLoops]
+  );
+
+  // Ranked integrity monitoring: tab visibility, window blur, camera stream end, and frame motion
+  useEffect(() => {
+    if (
+      roomState?.mode !== "RANKED" ||
+      roomState.phase !== "ACTIVE" ||
+      !selfParticipant
+    ) {
+      return;
+    }
+
+    const activeSolveOrInspect =
+      selfParticipant.status === "INSPECTING" ||
+      selfParticipant.status === "SOLVING" ||
+      selfParticipant.status === "VERIFYING_SOLVED";
+
+    if (!activeSolveOrInspect) return;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        reportViolation(
+          "TAB_HIDDEN",
+          "DNF enforced: Browser tab was hidden during Ranked solve."
+        );
+      }
+    };
+
+    const onWindowBlur = () => {
+      reportViolation(
+        "WINDOW_BLUR",
+        "DNF enforced: Browser window lost focus during Ranked solve."
+      );
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onWindowBlur);
+
+    const track = cameraStream?.getVideoTracks()[0];
+    const onTrackEnded = () => {
+      reportViolation(
+        "CAMERA_LOST",
+        "DNF enforced: Camera stream disconnected during Ranked solve."
+      );
+    };
+    track?.addEventListener("ended", onTrackEnded);
+
+    const motionTimer = window.setInterval(() => {
+      if (!cameraStream || cameraStream.getVideoTracks()[0]?.readyState !== "live") {
+        reportViolation(
+          "CAMERA_LOST",
+          "DNF enforced: Camera feed became inactive."
+        );
+        return;
+      }
+      const v = monitorVideoRef.current;
+      if (!v) return;
+      if (!motionCanvasRef.current) {
+        motionCanvasRef.current = document.createElement("canvas");
+      }
+      const res = sampleMotionFrame(
+        v,
+        motionCanvasRef.current,
+        prevLumaRef.current
+      );
+      if (!res) return;
+      prevLumaRef.current = res.luma;
+      setLiveMotionPct(Math.min(100, Math.round(res.motionScore * 900)));
+
+      if (timerModeRef.current === "SOLVING") {
+        const stats = motionSamplesRef.current;
+        stats.sum += res.motionScore;
+        stats.count += 1;
+        if (res.motionScore < 0.004) {
+          stats.zeroStreak += 1;
+        } else {
+          stats.zeroStreak = 0;
+        }
+        if (stats.zeroStreak >= 14 && !staticWarningSentRef.current) {
+          staticWarningSentRef.current = true;
+          reportViolation(
+            "STATIC_FRAME_WARNING",
+            "Warning: Low/static camera motion detected — match flagged for review."
+          );
+        }
+      }
+    }, 250);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onWindowBlur);
+      track?.removeEventListener("ended", onTrackEnded);
+      window.clearInterval(motionTimer);
+    };
+  }, [cameraStream, reportViolation, roomState?.mode, roomState?.phase, selfParticipant]);
 
   // Animation loop for Inspection and Solving
   useEffect(() => {
@@ -391,6 +735,38 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
     if (!room || !token || room.phase !== "ACTIVE") return;
     if (timerModeRef.current !== "IDLE") return;
 
+    const self = room.participants.find((p) => p.playerId === playerRef.current?.id);
+    if (self && self.status !== "READY") return;
+
+    if (room.mode === "RANKED") {
+      if (monitorVideoRef.current) {
+        const snap = captureJpegDataUrl(monitorVideoRef.current);
+        evidenceDraftRef.current.preSolveImg = snap;
+        void uploadEvidencePayload({ preSolveImg: snap });
+      }
+      if (cameraStreamRef.current && typeof MediaRecorder !== "undefined") {
+        try {
+          const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+            ? "video/webm;codecs=vp8"
+            : "video/webm";
+          recordedChunksRef.current = [];
+          const rec = new MediaRecorder(cameraStreamRef.current, {
+            mimeType,
+            videoBitsPerSecond: 200_000,
+          });
+          rec.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) {
+              recordedChunksRef.current.push(ev.data);
+            }
+          };
+          rec.start(1000);
+          mediaRecorderRef.current = rec;
+        } catch {
+          // Proceed with JPEG snapshots if MediaRecorder codec unsupported
+        }
+      }
+    }
+
     inspectStartPerfRef.current = performance.now();
     beep8PlayedRef.current = false;
     beep12PlayedRef.current = false;
@@ -404,7 +780,7 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
       roomCode: room.roomCode,
       sessionToken: token,
     });
-  }, []);
+  }, [uploadEvidencePayload]);
 
   const beginArmHold = useCallback(() => {
     if (timerModeRef.current !== "INSPECTING") return;
@@ -445,7 +821,6 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
       const inspectElapsed = performance.now() - inspectStartPerfRef.current;
       if (inspectElapsed > 17000) {
-        // Let server enforce DNF cleanly
         socketRef.current?.emit("match:start", {
           roomCode: room.roomCode,
           sessionToken: token,
@@ -493,17 +868,49 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
         sessionToken: token,
         clientSolveMs: elapsedMs,
       });
-    }
-  }, []);
 
-  // Desktop keyboard controls (Spacebar & any-key stop)
+      if (room.mode === "RANKED") {
+        const atStopSnap = monitorVideoRef.current
+          ? captureJpegDataUrl(monitorVideoRef.current)
+          : null;
+        evidenceDraftRef.current.atStopImg = atStopSnap;
+
+        const stats = motionSamplesRef.current;
+        const avgMotion = stats.count > 0 ? stats.sum / stats.count : 0;
+
+        window.setTimeout(() => {
+          void stopRecorderAndBuildClip().then((clipDataUrl) => {
+            void uploadEvidencePayload({
+              preSolveImg: evidenceDraftRef.current.preSolveImg,
+              atStopImg: atStopSnap,
+              clipDataUrl,
+              motionScore: avgMotion,
+              warnings: evidenceDraftRef.current.warnings,
+            });
+          });
+        }, 400);
+      }
+    }
+  }, [stopRecorderAndBuildClip, uploadEvidencePayload]);
+
+  // Desktop keyboard controls (Spacebar & any-key stop) when timer pad is active
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const activeTag = document.activeElement?.tagName;
-      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") {
+        return;
+      }
 
       const room = roomStateRef.current;
       if (!room || room.phase !== "ACTIVE") return;
+
+      const self = room.participants.find((p) => p.playerId === playerRef.current?.id);
+      if (
+        self &&
+        (self.status === "VERIFYING_SCRAMBLE" || self.status === "VERIFYING_SOLVED")
+      ) {
+        return;
+      }
 
       const mode = timerModeRef.current;
 
@@ -530,7 +937,9 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
     const onKeyUp = (e: KeyboardEvent) => {
       const activeTag = document.activeElement?.tagName;
-      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") {
+        return;
+      }
 
       if (ignoreKeyUntilUpRef.current) {
         ignoreKeyUntilUpRef.current = false;
@@ -554,11 +963,16 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
     };
   }, [beginArmHold, releaseArmHold, startInspection, stopSolve]);
 
-  // Mobile & mouse pointer handlers for the timer pad
   const handlePadPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const room = roomStateRef.current;
     if (!room || room.phase !== "ACTIVE") return;
+    if (
+      selfParticipant?.status === "VERIFYING_SCRAMBLE" ||
+      selfParticipant?.status === "VERIFYING_SOLVED"
+    ) {
+      return;
+    }
 
     e.preventDefault();
     const mode = timerModeRef.current;
@@ -580,7 +994,7 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore if capture unsupported
+        // Ignore
       }
       beginArmHold();
     }
@@ -615,6 +1029,18 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
     } catch {
       setCopiedCode(false);
     }
+  };
+
+  const ensureRankedReady = (): boolean => {
+    if (selectedMode === "CASUAL") return true;
+    if (!cameraStream || !calibration) {
+      setShowCameraSetup(true);
+      setErrorMsg(
+        "Ranked mode requires an active physical camera and 6-color calibration first."
+      );
+      return false;
+    }
+    return true;
   };
 
   const renderTimerText = () => {
@@ -664,12 +1090,18 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
       return "border-rose-500/60 bg-rose-950/20 shadow-[0_0_40px_-12px_rgba(244,63,94,0.35)]";
     if (timerMode === "ARMED")
       return "border-emerald-400 bg-emerald-950/30 shadow-[0_0_50px_-10px_rgba(16,185,129,0.45)]";
-    if (timerMode === "SOLVING")
-      return "border-zinc-700 bg-zinc-900/90";
-    if (timerMode === "INSPECTING")
-      return "border-amber-500/40 bg-amber-950/10";
+    if (timerMode === "SOLVING") return "border-zinc-700 bg-zinc-900/90";
+    if (timerMode === "INSPECTING") return "border-amber-500/40 bg-amber-950/10";
     return "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700";
   }, [timerMode]);
+
+  const showRankedLiveMonitor =
+    roomState?.mode === "RANKED" &&
+    roomState.phase === "ACTIVE" &&
+    cameraStream &&
+    (selfParticipant?.status === "READY" ||
+      selfParticipant?.status === "INSPECTING" ||
+      selfParticipant?.status === "SOLVING");
 
   return (
     <div className="mx-auto flex min-h-screen max-w-5xl flex-col px-4 py-4 sm:px-6 sm:py-6">
@@ -708,6 +1140,19 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
         <div className="flex items-center gap-2.5">
           <button
             type="button"
+            onClick={() => setShowCameraSetup((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              cameraStream && calibration
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+            }`}
+          >
+            <Camera className="h-3.5 w-3.5" />
+            {cameraStream && calibration ? "Cam Ready" : "Camera Setup"}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSoundEnabled((v) => !v)}
             className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
             title={soundEnabled ? "Mute inspection cues" : "Enable inspection cues"}
@@ -740,6 +1185,38 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {integrityAlert && (
+        <div className="mb-4 flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-sm text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>{integrityAlert}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIntegrityAlert(null)}
+            className="text-xs text-amber-300 underline"
+          >
+            OK
+          </button>
+        </div>
+      )}
+
+      {showCameraSetup && (
+        <div className="mb-5">
+          <CameraSetupPanel
+            stream={cameraStream}
+            cameraLabel={cameraLabel}
+            calibration={calibration}
+            onStreamReady={handleStreamReady}
+            onCalibrationComplete={(map) => {
+              setCalibration(map);
+              setErrorMsg(null);
+            }}
+            onClose={() => setShowCameraSetup(false)}
+          />
         </div>
       )}
 
@@ -777,9 +1254,20 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
             {/* Room Code Center Card */}
             <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-3">
               <div>
-                <p className="text-[11px] uppercase tracking-wider text-zinc-500">
-                  Room {roomState.roomCode} · Round #{Math.max(1, roomState.roundNumber)}
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500">
+                    Room {roomState.roomCode} · R{Math.max(1, roomState.roundNumber)}
+                  </p>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                      roomState.mode === "RANKED"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-zinc-800 text-zinc-400"
+                    }`}
+                  >
+                    {roomState.mode}
+                  </span>
+                </div>
                 <div className="mt-0.5 flex items-center gap-2">
                   <button
                     type="button"
@@ -860,7 +1348,7 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
             </div>
           </div>
 
-          {/* Waiting for Opponent Screen */}
+          {/* Waiting for Opponent */}
           {roomState.phase === "WAITING_OPPONENT" && (
             <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center">
               <Users className="mb-3 h-10 w-10 text-emerald-400" />
@@ -868,7 +1356,9 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                 Share room code with your opponent
               </h2>
               <p className="mt-1 text-sm text-zinc-400">
-                The 20-move scramble and 15s WCA inspection start as soon as both players are in.
+                {roomState.mode === "RANKED"
+                  ? "Ranked Camera Verification mode: both players will verify their scrambled 3x3 cube before inspection."
+                  : "The 20-move scramble and 15s WCA inspection start as soon as both players are in."}
               </p>
               <div className="mt-5 flex items-center gap-3 rounded-xl border border-zinc-700 bg-zinc-950 px-5 py-3">
                 <span className="font-mono text-2xl font-bold tracking-[0.25em] text-emerald-300">
@@ -892,7 +1382,10 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
               <div className="flex flex-col items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:flex-row sm:px-6">
                 <div className="flex-1 text-center sm:text-left">
                   <p className="text-[11px] font-medium uppercase tracking-widest text-zinc-500">
-                    Official 3x3 Scramble · 20 Moves
+                    Official 3x3 Scramble · 20 Moves ·{" "}
+                    {roomState.mode === "RANKED"
+                      ? "Ranked Camera Verified"
+                      : "Casual"}
                   </p>
                   <p className="mt-1.5 font-mono text-base font-medium leading-relaxed tracking-wide text-zinc-100 sm:text-lg">
                     {roomState.scramble}
@@ -905,10 +1398,80 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                 )}
               </div>
 
-              {/* Completed Match Results */}
-              {roomState.phase === "COMPLETED" && selfParticipant && opponentParticipant ? (
+              {/* Ranked Step 1: Pre-Inspection Scramble Verification */}
+              {roomState.phase === "ACTIVE" &&
+              selfParticipant?.status === "VERIFYING_SCRAMBLE" &&
+              roomState.cubeState ? (
+                <CubeFaceScanner
+                  mode="SCRAMBLE"
+                  stream={cameraStream}
+                  calibration={calibration}
+                  expectedCube={roomState.cubeState}
+                  rejectionInfo={scanRejection}
+                  onSubmitCube={(scannedCube: CubeState) => {
+                    if (!sessionToken) return;
+                    socketRef.current?.emit("match:verify_scramble", {
+                      roomCode: roomState.roomCode,
+                      sessionToken,
+                      scannedCube,
+                    });
+                  }}
+                  onNeedRecalibrate={() => setShowCameraSetup(true)}
+                />
+              ) : roomState.phase === "ACTIVE" &&
+                selfParticipant?.status === "VERIFYING_SOLVED" ? (
+                /* Ranked Step 3: Post-Solve 6-Face Solved Verification */
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 text-sm">
+                    <span className="text-zinc-200">
+                      Timer stopped at{" "}
+                      <strong className="font-mono text-emerald-300">
+                        {formatSolveTime(
+                          ownFinishedAck?.finalTimeMs ?? displayMs,
+                          ownFinishedAck?.penalty ?? activePenalty
+                        )}
+                      </strong>{" "}
+                      — Scan all 6 faces to verify Solved state.
+                    </span>
+                  </div>
+
+                  <CubeFaceScanner
+                    mode="SOLVED"
+                    stream={cameraStream}
+                    calibration={calibration}
+                    expectedCube={solvedCubeMemo}
+                    rejectionInfo={scanRejection}
+                    onSubmitCube={(scannedCube: CubeState) => {
+                      if (!sessionToken) return;
+                      const postSnap = monitorVideoRef.current
+                        ? captureJpegDataUrl(monitorVideoRef.current)
+                        : null;
+                      evidenceDraftRef.current.postSolveImg = postSnap;
+                      void uploadEvidencePayload({ postSolveImg: postSnap });
+
+                      socketRef.current?.emit("match:verify_solved", {
+                        roomCode: roomState.roomCode,
+                        sessionToken,
+                        scannedCube,
+                      });
+                    }}
+                    onAbortDnf={() => {
+                      if (!sessionToken) return;
+                      socketRef.current?.emit("match:verify_solved", {
+                        roomCode: roomState.roomCode,
+                        sessionToken,
+                        abortAsDnf: true,
+                      });
+                    }}
+                    onNeedRecalibrate={() => setShowCameraSetup(true)}
+                  />
+                </div>
+              ) : roomState.phase === "COMPLETED" &&
+                selfParticipant &&
+                opponentParticipant ? (
+                /* Completed Match Results */
                 <div className="flex flex-1 flex-col justify-center gap-5 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6">
-                  <div className="text-center">
+                  <div className="flex flex-wrap items-center justify-center gap-2">
                     {roomState.isDraw ? (
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-800 px-3.5 py-1 text-xs font-semibold uppercase tracking-wider text-zinc-200">
                         Match Draw
@@ -921,6 +1484,13 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                     ) : (
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-4 py-1 text-xs font-semibold uppercase tracking-wider text-rose-300">
                         Defeat
+                      </span>
+                    )}
+
+                    {roomState.flagged && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-950/40 px-3 py-1 text-xs font-semibold text-rose-300">
+                        <Flag className="h-3.5 w-3.5" />
+                        FLAGGED: {roomState.flagReason || "Anomaly detected"}
                       </span>
                     )}
                   </div>
@@ -973,11 +1543,18 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                             <span className="font-mono text-4xl font-bold tabular-nums text-zinc-50">
                               {formatSolveTime(p.finalTimeMs, p.penalty)}
                             </span>
-                            {p.penalty && p.penalty !== "NONE" && (
-                              <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-semibold text-amber-300">
-                                Penalty: {p.penalty}
-                              </span>
-                            )}
+                            <div className="flex items-center gap-1.5">
+                              {p.integrityStatus !== "OK" && (
+                                <span className="rounded bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-300">
+                                  {p.integrityStatus}
+                                </span>
+                              )}
+                              {p.penalty && p.penalty !== "NONE" && (
+                                <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-semibold text-amber-300">
+                                  Penalty: {p.penalty}
+                                </span>
+                              )}
+                            </div>
                           </div>
                           {p.rawTimeMs !== null && p.penalty === "+2" && (
                             <p className="mt-1 font-mono text-xs text-zinc-500">
@@ -1008,6 +1585,29 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                           : "Play Next Round"}
                     </button>
 
+                    {roomState.matchId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEvidenceModalMatch({
+                            matchId: roomState.matchId!,
+                            playerNames: {
+                              [selfParticipant.playerId]: selfParticipant.username,
+                              [opponentParticipant.playerId]:
+                                opponentParticipant.username,
+                            },
+                            canReport: true,
+                            flagged: roomState.flagged,
+                            flagReason: roomState.flagReason,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-950/20 px-4 py-3 text-sm font-medium text-rose-200 hover:bg-rose-950/40"
+                      >
+                        <Flag className="h-4 w-4" />
+                        Evidence &amp; Report
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => socketRef.current?.emit("room:leave")}
@@ -1018,80 +1618,129 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                   </div>
                 </div>
               ) : (
-                /* Interactive Monotonic Timer Pad */
-                <div
-                  onPointerDown={handlePadPointerDown}
-                  onPointerUp={handlePadPointerUpOrCancel}
-                  onPointerCancel={handlePadPointerUpOrCancel}
-                  className={`timer-pad flex min-h-[300px] flex-1 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 p-6 text-center transition-colors sm:min-h-[360px] ${padBorderClass}`}
-                >
-                  {activePenalty === "+2" && timerMode === "SOLVING" && (
-                    <span className="mb-2 rounded-full bg-amber-500/20 px-3 py-0.5 font-mono text-xs font-semibold text-amber-300">
-                      +2 Inspection Penalty Active
-                    </span>
+                /* Interactive Monotonic Timer Pad + Ranked Live PIP Monitor */
+                <div className="relative flex flex-1 flex-col">
+                  {showRankedLiveMonitor && (
+                    <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/80 px-4 py-2">
+                      <div className="flex items-center gap-3">
+                        <video
+                          ref={monitorVideoRef}
+                          playsInline
+                          muted
+                          autoPlay
+                          className="h-14 w-20 rounded-lg border border-zinc-700 bg-black object-cover"
+                        />
+                        <div>
+                          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                            <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                            RANKED MONITOR ACTIVE
+                          </div>
+                          <p className="text-[11px] text-zinc-400">
+                            Stay in tab with cube visible. Switching tab or losing camera triggers automatic DNF.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="hidden w-28 sm:block">
+                        <div className="mb-1 flex justify-between text-[10px] text-zinc-500">
+                          <span>Motion</span>
+                          <span>{liveMotionPct}%</span>
+                        </div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            className="h-full bg-emerald-400 transition-all duration-150"
+                            style={{ width: `${liveMotionPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
                   )}
 
                   <div
-                    className={`font-mono text-6xl font-bold tracking-tight tabular-nums sm:text-8xl ${timerColorClass}`}
+                    onPointerDown={handlePadPointerDown}
+                    onPointerUp={handlePadPointerUpOrCancel}
+                    onPointerCancel={handlePadPointerUpOrCancel}
+                    className={`timer-pad flex min-h-[290px] flex-1 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 p-6 text-center transition-colors sm:min-h-[340px] ${padBorderClass}`}
                   >
-                    {renderTimerText()}
-                  </div>
+                    {activePenalty === "+2" && timerMode === "SOLVING" && (
+                      <span className="mb-2 rounded-full bg-amber-500/20 px-3 py-0.5 font-mono text-xs font-semibold text-amber-300">
+                        +2 Inspection Penalty Active
+                      </span>
+                    )}
 
-                  <div className="mt-5 max-w-md space-y-1.5 text-sm text-zinc-400">
-                    {timerMode === "IDLE" && (
-                      <>
-                        <p className="font-medium text-zinc-200">
-                          Tap here or press <kbd className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-xs">Space</kbd> to start 15s WCA Inspection
+                    <div
+                      className={`font-mono text-6xl font-bold tracking-tight tabular-nums sm:text-8xl ${timerColorClass}`}
+                    >
+                      {renderTimerText()}
+                    </div>
+
+                    <div className="mt-5 max-w-md space-y-1.5 text-sm text-zinc-400">
+                      {timerMode === "IDLE" && (
+                        <>
+                          <p className="font-medium text-zinc-200">
+                            Tap here or press{" "}
+                            <kbd className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-xs">
+                              Space
+                            </kbd>{" "}
+                            to start 15s WCA Inspection
+                          </p>
+                          <p className="text-xs text-zinc-500">
+                            15–17s = +2 penalty · &gt;17s = DNF
+                          </p>
+                        </>
+                      )}
+
+                      {timerMode === "INSPECTING" && (
+                        <>
+                          <p className="font-medium text-amber-200">
+                            Hold{" "}
+                            <kbd className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-xs">
+                              Space
+                            </kbd>{" "}
+                            or Touch &amp; Hold screen (0.25s) to arm
+                          </p>
+                          {holdHint && (
+                            <p className="text-xs text-rose-400">{holdHint}</p>
+                          )}
+                        </>
+                      )}
+
+                      {timerMode === "HOLDING" && (
+                        <p className="font-medium text-rose-300">
+                          Keep holding...
                         </p>
-                        <p className="text-xs text-zinc-500">
-                          15–17s = +2 penalty · &gt;17s = DNF
+                      )}
+
+                      {timerMode === "ARMED" && (
+                        <p className="font-semibold text-emerald-300">
+                          READY — Release to start solve!
                         </p>
-                      </>
-                    )}
+                      )}
 
-                    {timerMode === "INSPECTING" && (
-                      <>
-                        <p className="font-medium text-amber-200">
-                          Hold <kbd className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-xs">Space</kbd> or Touch &amp; Hold screen (0.25s) to arm
+                      {timerMode === "SOLVING" && (
+                        <p className="font-medium text-zinc-300">
+                          Press any key or tap screen to STOP
                         </p>
-                        {holdHint && (
-                          <p className="text-xs text-rose-400">{holdHint}</p>
-                        )}
-                      </>
-                    )}
+                      )}
 
-                    {timerMode === "HOLDING" && (
-                      <p className="font-medium text-rose-300">
-                        Keep holding...
-                      </p>
-                    )}
-
-                    {timerMode === "ARMED" && (
-                      <p className="font-semibold text-emerald-300">
-                        READY — Release to start solve!
-                      </p>
-                    )}
-
-                    {timerMode === "SOLVING" && (
-                      <p className="font-medium text-zinc-300">
-                        Press any key or tap screen to STOP
-                      </p>
-                    )}
-
-                    {timerMode === "FINISHED" && (
-                      <div className="space-y-1">
-                        <p className="font-medium text-zinc-200">
-                          Solve locked &amp; verified by server
-                        </p>
-                        <p className="text-xs text-zinc-400">
-                          Waiting for{" "}
-                          <span className="text-zinc-200">
-                            {opponentParticipant?.username ?? "opponent"}
-                          </span>{" "}
-                          ({opponentParticipant ? statusBadgeMeta(opponentParticipant.status).label : "Working"})...
-                        </p>
-                      </div>
-                    )}
+                      {timerMode === "FINISHED" && (
+                        <div className="space-y-1">
+                          <p className="font-medium text-zinc-200">
+                            Solve locked &amp; verified by server
+                          </p>
+                          <p className="text-xs text-zinc-400">
+                            Waiting for{" "}
+                            <span className="text-zinc-200">
+                              {opponentParticipant?.username ?? "opponent"}
+                            </span>{" "}
+                            (
+                            {opponentParticipant
+                              ? statusBadgeMeta(opponentParticipant.status).label
+                              : "Working"}
+                            )...
+                          </p>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -1159,14 +1808,70 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
 
             {/* Matchmaking & Rooms Card */}
             <section className="flex flex-col justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 lg:col-span-7">
-              <div>
-                <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
-                  1v1 Matchmaking
-                </h2>
-                <p className="mt-1 text-sm text-zinc-400">
-                  Race identical 20-move scrambles with WCA 15s inspection and live ELO stakes.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
+                    1v1 Matchmaking
+                  </h2>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Choose Casual timer or Ranked with Camera Anti-Cheat.
+                  </p>
+                </div>
+
+                {/* Mode Switcher */}
+                <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+                  <button
+                    type="button"
+                    disabled={queued}
+                    onClick={() => setSelectedMode("CASUAL")}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      selectedMode === "CASUAL"
+                        ? "bg-zinc-100 text-zinc-950"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Casual
+                  </button>
+                  <button
+                    type="button"
+                    disabled={queued}
+                    onClick={() => {
+                      setSelectedMode("RANKED");
+                      if (!cameraStream || !calibration) {
+                        setShowCameraSetup(true);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      selectedMode === "RANKED"
+                        ? "bg-emerald-500 text-zinc-950"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Ranked (Cam)
+                  </button>
+                </div>
               </div>
+
+              {selectedMode === "RANKED" && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 text-emerald-200">
+                    <Camera className="h-4 w-4 text-emerald-400" />
+                    <span>
+                      {cameraStream && calibration
+                        ? `Verified: ${cameraLabel} + 6 colors calibrated`
+                        : "Camera & 6-color calibration required before entering Ranked"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCameraSetup(true)}
+                    className="rounded-lg bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300 hover:bg-emerald-500/30"
+                  >
+                    {cameraStream && calibration ? "Recalibrate" : "Setup Now"}
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {queued ? (
@@ -1176,28 +1881,38 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                     className="flex items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-500/25"
                   >
                     <Search className="h-4 w-4 animate-pulse" />
-                    Searching Opponent... (Cancel)
+                    Searching ({selectedMode})... Cancel
                   </button>
                 ) : (
                   <button
                     type="button"
                     disabled={!connected || !player}
-                    onClick={() => socketRef.current?.emit("queue:join")}
+                    onClick={() => {
+                      if (!ensureRankedReady()) return;
+                      socketRef.current?.emit("queue:join", {
+                        mode: selectedMode,
+                      });
+                    }}
                     className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
                   >
                     <Zap className="h-4 w-4" />
-                    Quick Match (1v1 Random)
+                    Quick Match ({selectedMode})
                   </button>
                 )}
 
                 <button
                   type="button"
                   disabled={!connected || !player || queued}
-                  onClick={() => socketRef.current?.emit("room:create")}
+                  onClick={() => {
+                    if (!ensureRankedReady()) return;
+                    socketRef.current?.emit("room:create", {
+                      mode: selectedMode,
+                    });
+                  }}
                   className="flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-3.5 text-sm font-semibold text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
                 >
                   <Plus className="h-4 w-4" />
-                  Create Private Room
+                  Create {selectedMode === "RANKED" ? "Ranked" : "Private"} Room
                 </button>
               </div>
 
@@ -1328,6 +2043,15 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                   >
                     <div className="flex flex-wrap items-center gap-2 text-sm">
                       <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          m.mode === "RANKED"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-zinc-800 text-zinc-400"
+                        }`}
+                      >
+                        {m.mode}
+                      </span>
+                      <span
                         className={`font-medium ${
                           m.winnerId === m.player1.id
                             ? "text-emerald-300"
@@ -1352,16 +2076,68 @@ export function DuelArena({ initialRoomCode }: { initialRoomCode?: string }) {
                       <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-xs">
                         {formatSolveTime(m.player2.finalMs, m.player2.penalty)}
                       </span>
+                      {m.flagged && (
+                        <span className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
+                          <Flag className="h-3 w-3" />
+                          FLAGGED
+                        </span>
+                      )}
                     </div>
-                    <span className="font-mono text-[11px] text-zinc-500">
-                      Room {m.roomCode} · R{m.roundNumber}
-                    </span>
+
+                    <div className="flex items-center gap-2">
+                      {(m.hasEvidence || m.mode === "RANKED") && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEvidenceModalMatch({
+                              matchId: m.id,
+                              playerNames: {
+                                [m.player1.id]: m.player1.username,
+                                [m.player2.id]: m.player2.username,
+                              },
+                              canReport:
+                                player?.id === m.player1.id ||
+                                player?.id === m.player2.id,
+                              flagged: m.flagged,
+                              flagReason: m.flagReason,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                        >
+                          <Eye className="h-3 w-3" />
+                          Evidence
+                        </button>
+                      )}
+                      <span className="font-mono text-[11px] text-zinc-500">
+                        Room {m.roomCode} · R{m.roundNumber}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
             )}
           </section>
         </main>
+      )}
+
+      {evidenceModalMatch && player && (
+        <MatchEvidenceModal
+          matchId={evidenceModalMatch.matchId}
+          playerNames={evidenceModalMatch.playerNames}
+          selfClientId={player.clientId}
+          canReport={evidenceModalMatch.canReport}
+          initialFlagged={evidenceModalMatch.flagged}
+          initialFlagReason={evidenceModalMatch.flagReason}
+          onFlagged={(flagReason) => {
+            setRoomState((prev) =>
+              prev && prev.matchId === evidenceModalMatch.matchId
+                ? { ...prev, flagged: true, flagReason }
+                : prev
+            );
+            void fetchLobbyStats();
+          }}
+          onClose={() => setEvidenceModalMatch(null)}
+        />
       )}
     </div>
   );

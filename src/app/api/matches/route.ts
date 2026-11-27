@@ -19,6 +19,7 @@ export async function GET(req: NextRequest) {
     include: {
       player1: { select: { id: true, username: true } },
       player2: { select: { id: true, username: true } },
+      _count: { select: { evidences: true } },
     },
   });
 
@@ -26,15 +27,21 @@ export async function GET(req: NextRequest) {
     id: m.id,
     roomCode: m.roomCode,
     roundNumber: m.roundNumber,
+    mode: m.mode,
     scramble: m.scramble,
+    status: m.status,
+    flagged: m.flagged,
+    flagReason: m.flagReason,
     createdAt: m.createdAt.toISOString(),
     winnerId: m.winnerId,
+    hasEvidence: m._count.evidences > 0,
     player1: {
       id: m.player1.id,
       username: m.player1.username,
       rawMs: m.player1RawMs,
       penalty: m.player1Penalty,
       finalMs: m.player1FinalMs,
+      integrity: m.player1Integrity,
       eloBefore: m.player1EloBefore,
       eloAfter: m.player1EloAfter,
     },
@@ -44,6 +51,7 @@ export async function GET(req: NextRequest) {
       rawMs: m.player2RawMs,
       penalty: m.player2Penalty,
       finalMs: m.player2FinalMs,
+      integrity: m.player2Integrity,
       eloBefore: m.player2EloBefore,
       eloAfter: m.player2EloAfter,
     },

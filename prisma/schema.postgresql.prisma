@@ -1,4 +1,4 @@
-// d:\Project\cubeduel\prisma\schema.postgresql.prisma — Prisma PostgreSQL schema for Render Free tier
+// d:\Project\cubeduel\prisma\schema.postgresql.prisma — Prisma PostgreSQL schema for Render deployment
 
 generator client {
   provider = "prisma-client-js"
@@ -29,23 +29,59 @@ model Match {
   id               String   @id @default(cuid())
   roomCode         String
   roundNumber      Int      @default(1)
+  mode             String   @default("CASUAL")
   scramble         String
   player1Id        String
   player2Id        String
   player1RawMs     Int?
   player1Penalty   String   @default("NONE")
   player1FinalMs   Int?
+  player1Integrity String   @default("OK")
   player2RawMs     Int?
   player2Penalty   String   @default("NONE")
   player2FinalMs   Int?
+  player2Integrity String   @default("OK")
   winnerId         String?
   player1EloBefore Int
   player1EloAfter  Int
   player2EloBefore Int
   player2EloAfter  Int
   status           String   @default("COMPLETED")
+  flagged          Boolean  @default(false)
+  flagReason       String?
   createdAt        DateTime @default(now())
 
-  player1 Player @relation("Player1Matches", fields: [player1Id], references: [id])
-  player2 Player @relation("Player2Matches", fields: [player2Id], references: [id])
+  player1   Player          @relation("Player1Matches", fields: [player1Id], references: [id])
+  player2   Player          @relation("Player2Matches", fields: [player2Id], references: [id])
+  evidences MatchEvidence[]
+  reports   MatchReport[]
+}
+
+model MatchEvidence {
+  id           String   @id @default(cuid())
+  matchId      String
+  playerId     String
+  preSolveImg  String?
+  atStopImg    String?
+  postSolveImg String?
+  clipDataUrl  String?
+  motionScore  Float?
+  warningsJson String?
+  createdAt    DateTime @default(now())
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, playerId])
+}
+
+model MatchReport {
+  id         String   @id @default(cuid())
+  matchId    String
+  reporterId String
+  reportedId String
+  reason     String
+  details    String?
+  createdAt  DateTime @default(now())
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
 }

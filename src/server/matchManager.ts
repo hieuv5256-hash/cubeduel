@@ -1,12 +1,21 @@
-// d:\Project\cubeduel\src\server\matchManager.ts — Server-authoritative 1v1 room, queue, WCA timer, and ELO manager
+// d:\Project\cubeduel\src\server\matchManager.ts — Server-authoritative 1v1 room, queue, WCA timer, camera verification & ELO manager
 
 import crypto from "node:crypto";
 import type { Server, Socket } from "socket.io";
 import { prisma } from "./db";
-import { applyScramble, generateScramble } from "../lib/cube";
+import { evaluateMatchAnomaly } from "../lib/anticheat";
+import {
+  applyScramble,
+  compareCubeStates,
+  createSolvedCube,
+  generateScramble,
+} from "../lib/cube";
 import { calculateElo } from "../lib/elo";
 import type {
   CubeState,
+  IntegrityReason,
+  MatchEvidenceSummary,
+  MatchMode,
   Penalty,
   PlayerRoundStatus,
   PlayerSummary,
@@ -20,6 +29,15 @@ const INSPECTION_PENALTY_THRESHOLD_MS = 15_000;
 const INSPECTION_WATCHER_MS = 17_060;
 const DISCONNECT_GRACE_MS = 12_000;
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+interface StagedEvidence {
+  preSolveImg?: string | null;
+  atStopImg?: string | null;
+  postSolveImg?: string | null;
+  clipDataUrl?: string | null;
+  motionScore?: number | null;
+  warnings?: string[];
+}
 
 interface ParticipantState {
   playerId: string;
@@ -40,16 +58,23 @@ interface ParticipantState {
   eloBefore: number | null;
   eloAfter: number | null;
   wantsRematch: boolean;
+  integrityStatus: string;
+  integrityWarnings: string[];
+  evidence: StagedEvidence | null;
 }
 
 interface RoomState {
   roomCode: string;
+  mode: MatchMode;
   phase: RoomPhase;
   roundNumber: number;
+  matchId: string | null;
   scramble: string | null;
   cubeState: CubeState | null;
   winnerId: string | null;
   isDraw: boolean;
+  flagged: boolean;
+  flagReason: string | null;
   finalizing: boolean;
   participants: ParticipantState[];
 }
@@ -60,6 +85,7 @@ interface QueueEntry {
   clientId: string;
   username: string;
   elo: number;
+  mode: MatchMode;
 }
 
 export class MatchManager {
@@ -68,6 +94,8 @@ export class MatchManager {
   private socketToRoom = new Map<string, string>();
   private socketToPlayer = new Map<string, PlayerSummary>();
   private queue: QueueEntry[] = [];
+  // Cache completed match tokens briefly so delayed MediaRecorder clip uploads authenticate cleanly
+  private completedTokens = new Map<string, { matchId: string; playerId: string }>();
 
   constructor(io: Server) {
     this.io = io;
@@ -116,7 +144,7 @@ export class MatchManager {
     this.socketToPlayer.set(socket.id, summary);
     socket.emit("player:identified", summary);
 
-    // Check if this player had a disconnected active slot in any room
+    // Reattach disconnected slot if player returns within grace window
     for (const room of this.rooms.values()) {
       const slot = room.participants.find(
         (p) => p.playerId === summary.id && !p.connected
@@ -184,6 +212,9 @@ export class MatchManager {
       eloBefore: null,
       eloAfter: null,
       wantsRematch: false,
+      integrityStatus: "OK",
+      integrityWarnings: [],
+      evidence: null,
     };
   }
 
@@ -196,7 +227,7 @@ export class MatchManager {
       status: p.status,
       wantsRematch: p.wantsRematch,
       connected: p.connected,
-      // Keep exact times hidden until both players finish
+      integrityStatus: p.integrityStatus,
       rawTimeMs: revealDetails ? p.rawTimeMs : null,
       penalty: revealDetails ? p.penalty : null,
       finalTimeMs: revealDetails ? p.finalTimeMs : null,
@@ -206,12 +237,16 @@ export class MatchManager {
 
     return {
       roomCode: room.roomCode,
+      mode: room.mode,
       phase: room.phase,
       roundNumber: room.roundNumber,
+      matchId: room.matchId,
       scramble: room.scramble,
       cubeState: room.cubeState,
       winnerId: room.winnerId,
       isDraw: room.isDraw,
+      flagged: room.flagged,
+      flagReason: room.flagReason,
       participants,
     };
   }
@@ -220,7 +255,7 @@ export class MatchManager {
     this.io.to(room.roomCode).emit("room:state", this.buildPublicRoomState(room));
   }
 
-  async createRoom(socket: Socket): Promise<void> {
+  async createRoom(socket: Socket, mode: MatchMode = "CASUAL"): Promise<void> {
     const player = this.getIdentifiedPlayer(socket);
     if (!player) {
       socket.emit("error:message", { message: "Player not identified yet." });
@@ -230,15 +265,20 @@ export class MatchManager {
     this.leaveQueue(socket);
     await this.leaveCurrentRoom(socket, false);
 
+    const safeMode: MatchMode = mode === "RANKED" ? "RANKED" : "CASUAL";
     const roomCode = this.generateRoomCode();
     const room: RoomState = {
       roomCode,
+      mode: safeMode,
       phase: "WAITING_OPPONENT",
       roundNumber: 0,
+      matchId: null,
       scramble: null,
       cubeState: null,
       winnerId: null,
       isDraw: false,
+      flagged: false,
+      flagReason: null,
       finalizing: false,
       participants: [this.createParticipant(player, socket.id)],
     };
@@ -299,16 +339,16 @@ export class MatchManager {
     this.startRound(room);
   }
 
-  async joinQueue(socket: Socket): Promise<void> {
+  async joinQueue(socket: Socket, mode: MatchMode = "CASUAL"): Promise<void> {
     const player = this.getIdentifiedPlayer(socket);
     if (!player) {
       socket.emit("error:message", { message: "Player not identified yet." });
       return;
     }
 
+    const safeMode: MatchMode = mode === "RANKED" ? "RANKED" : "CASUAL";
     await this.leaveCurrentRoom(socket, false);
 
-    // Prune stale queue entries or same player
     this.queue = this.queue.filter(
       (q) =>
         q.socketId !== socket.id &&
@@ -316,19 +356,21 @@ export class MatchManager {
         this.io.sockets.sockets.has(q.socketId)
     );
 
-    const opponentEntry = this.queue.shift();
-    if (!opponentEntry) {
+    const matchIdx = this.queue.findIndex((q) => q.mode === safeMode);
+    if (matchIdx === -1) {
       this.queue.push({
         socketId: socket.id,
         playerId: player.id,
         clientId: player.clientId,
         username: player.username,
         elo: player.elo,
+        mode: safeMode,
       });
-      socket.emit("queue:status", { queued: true, queueSize: this.queue.length });
+      socket.emit("queue:status", { queued: true, mode: safeMode });
       return;
     }
 
+    const [opponentEntry] = this.queue.splice(matchIdx, 1);
     const opponentSocket = this.io.sockets.sockets.get(opponentEntry.socketId);
     if (!opponentSocket) {
       this.queue.push({
@@ -337,8 +379,9 @@ export class MatchManager {
         clientId: player.clientId,
         username: player.username,
         elo: player.elo,
+        mode: safeMode,
       });
-      socket.emit("queue:status", { queued: true, queueSize: this.queue.length });
+      socket.emit("queue:status", { queued: true, mode: safeMode });
       return;
     }
 
@@ -357,12 +400,16 @@ export class MatchManager {
     const roomCode = this.generateRoomCode();
     const room: RoomState = {
       roomCode,
+      mode: safeMode,
       phase: "ACTIVE",
       roundNumber: 0,
+      matchId: null,
       scramble: null,
       cubeState: null,
       winnerId: null,
       isDraw: false,
+      flagged: false,
+      flagReason: null,
       finalizing: false,
       participants: [
         this.createParticipant(opponentSummary, opponentSocket.id),
@@ -376,8 +423,8 @@ export class MatchManager {
     opponentSocket.join(roomCode);
     socket.join(roomCode);
 
-    opponentSocket.emit("queue:status", { queued: false, queueSize: 0 });
-    socket.emit("queue:status", { queued: false, queueSize: 0 });
+    opponentSocket.emit("queue:status", { queued: false, mode: safeMode });
+    socket.emit("queue:status", { queued: false, mode: safeMode });
 
     this.startRound(room);
   }
@@ -386,22 +433,28 @@ export class MatchManager {
     const before = this.queue.length;
     this.queue = this.queue.filter((q) => q.socketId !== socket.id);
     if (this.queue.length !== before) {
-      socket.emit("queue:status", { queued: false, queueSize: this.queue.length });
+      socket.emit("queue:status", { queued: false });
     }
   }
 
   private startRound(room: RoomState): void {
     room.roundNumber += 1;
     room.phase = "ACTIVE";
+    room.matchId = null;
     room.winnerId = null;
     room.isDraw = false;
+    room.flagged = false;
+    room.flagReason = null;
     room.finalizing = false;
     room.scramble = generateScramble(20);
     room.cubeState = applyScramble(room.scramble);
 
+    const initialStatus: PlayerRoundStatus =
+      room.mode === "RANKED" ? "VERIFYING_SCRAMBLE" : "READY";
+
     for (const p of room.participants) {
       this.clearParticipantTimers(p);
-      p.status = "READY";
+      p.status = initialStatus;
       p.sessionToken = crypto.randomBytes(24).toString("hex");
       p.inspectStartedNs = null;
       p.solveStartedNs = null;
@@ -411,11 +464,13 @@ export class MatchManager {
       p.eloBefore = null;
       p.eloAfter = null;
       p.wantsRematch = false;
+      p.integrityStatus = "OK";
+      p.integrityWarnings = [];
+      p.evidence = null;
     }
 
     this.broadcastRoomState(room);
 
-    // Send each player's private cryptographic session_token
     for (const p of room.participants) {
       this.io.to(p.socketId).emit("match:token", {
         roomCode: room.roomCode,
@@ -429,7 +484,7 @@ export class MatchManager {
     socket: Socket,
     roomCode: string,
     sessionToken: string,
-    expectedStatus: PlayerRoundStatus
+    allowedStatuses: PlayerRoundStatus[]
   ): { room: RoomState; participant: ParticipantState } | null {
     const code = roomCode.trim().toUpperCase();
     const room = this.rooms.get(code);
@@ -449,7 +504,7 @@ export class MatchManager {
       return null;
     }
 
-    if (participant.status !== expectedStatus) {
+    if (!allowedStatuses.includes(participant.status)) {
       socket.emit("error:message", {
         message: `Invalid state transition from ${participant.status}.`,
       });
@@ -457,6 +512,157 @@ export class MatchManager {
     }
 
     return { room, participant };
+  }
+
+  handleVerifyScramble(
+    socket: Socket,
+    payload: { roomCode: string; sessionToken: string; scannedCube: CubeState }
+  ): void {
+    const ctx = this.validateAction(
+      socket,
+      payload.roomCode,
+      payload.sessionToken,
+      ["VERIFYING_SCRAMBLE"]
+    );
+    if (!ctx) return;
+
+    const { room, participant } = ctx;
+    if (!room.cubeState) return;
+
+    const result = compareCubeStates(payload.scannedCube, room.cubeState);
+    if (!result.matches) {
+      socket.emit("match:scramble_rejected", {
+        valid: false,
+        mismatchedFaces: result.mismatchedFaces,
+        message: `Scramble mismatch on face(s): ${result.mismatchedFaces.join(", ")} (${result.mismatchedStickers} sticker(s) differ).`,
+      });
+      return;
+    }
+
+    participant.status = "READY";
+    socket.emit("match:scramble_verified", { valid: true, mismatchedFaces: [] });
+    this.broadcastRoomState(room);
+  }
+
+  handleVerifySolved(
+    socket: Socket,
+    payload: {
+      roomCode: string;
+      sessionToken: string;
+      scannedCube?: CubeState;
+      abortAsDnf?: boolean;
+    }
+  ): void {
+    const ctx = this.validateAction(
+      socket,
+      payload.roomCode,
+      payload.sessionToken,
+      ["VERIFYING_SOLVED"]
+    );
+    if (!ctx) return;
+
+    const { room, participant } = ctx;
+
+    if (payload.abortAsDnf) {
+      participant.penalty = "DNF";
+      participant.rawTimeMs = null;
+      participant.finalTimeMs = null;
+      participant.integrityStatus = "UNSOLVED_DNF";
+      participant.status = "FINISHED";
+
+      this.io.to(participant.socketId).emit("match:finished_ack", {
+        roomCode: room.roomCode,
+        roundNumber: room.roundNumber,
+        rawTimeMs: null,
+        penalty: "DNF",
+        finalTimeMs: null,
+      });
+
+      this.broadcastRoomState(room);
+      void this.checkRoundComplete(room);
+      return;
+    }
+
+    const result = compareCubeStates(payload.scannedCube, createSolvedCube());
+    if (!result.matches) {
+      socket.emit("match:solved_rejected", {
+        valid: false,
+        mismatchedFaces: result.mismatchedFaces,
+        message: `Cube is not solved on face(s): ${result.mismatchedFaces.join(", ")}. Rescan or claim DNF.`,
+      });
+      return;
+    }
+
+    participant.status = "FINISHED";
+    this.io.to(participant.socketId).emit("match:finished_ack", {
+      roomCode: room.roomCode,
+      roundNumber: room.roundNumber,
+      rawTimeMs: participant.rawTimeMs,
+      penalty: participant.penalty ?? "NONE",
+      finalTimeMs: participant.finalTimeMs,
+      pendingSolvedVerification: false,
+    });
+
+    this.broadcastRoomState(room);
+    void this.checkRoundComplete(room);
+  }
+
+  handleIntegrityViolation(
+    socket: Socket,
+    payload: { roomCode: string; sessionToken: string; reason: IntegrityReason }
+  ): void {
+    const ctx = this.validateAction(
+      socket,
+      payload.roomCode,
+      payload.sessionToken,
+      ["VERIFYING_SCRAMBLE", "READY", "INSPECTING", "SOLVING", "VERIFYING_SOLVED"]
+    );
+    if (!ctx) return;
+
+    const { room, participant } = ctx;
+    if (room.mode !== "RANKED") return;
+
+    const reason = payload.reason;
+    if (!participant.integrityWarnings.includes(reason)) {
+      participant.integrityWarnings.push(reason);
+    }
+
+    if (reason === "STATIC_FRAME_WARNING") {
+      if (participant.integrityStatus === "OK") {
+        participant.integrityStatus = "WARNING";
+      }
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    // Hard DNF enforcement on camera stream loss or tab/window departure during active phase
+    if (
+      participant.status === "INSPECTING" ||
+      participant.status === "SOLVING" ||
+      participant.status === "VERIFYING_SOLVED"
+    ) {
+      if (participant.inspectTimer) {
+        clearTimeout(participant.inspectTimer);
+        participant.inspectTimer = null;
+      }
+
+      participant.integrityStatus = reason;
+      participant.penalty = "DNF";
+      participant.rawTimeMs = null;
+      participant.finalTimeMs = null;
+      participant.status = "FINISHED";
+
+      this.io.to(participant.socketId).emit("match:finished_ack", {
+        roomCode: room.roomCode,
+        roundNumber: room.roundNumber,
+        rawTimeMs: null,
+        penalty: "DNF",
+        finalTimeMs: null,
+      });
+
+      this.broadcastRoomState(room);
+      void this.checkRoundComplete(room);
+    }
   }
 
   handleInspect(
@@ -467,7 +673,7 @@ export class MatchManager {
       socket,
       payload.roomCode,
       payload.sessionToken,
-      "READY"
+      ["READY"]
     );
     if (!ctx) return;
 
@@ -506,7 +712,7 @@ export class MatchManager {
       socket,
       payload.roomCode,
       payload.sessionToken,
-      "INSPECTING"
+      ["INSPECTING"]
     );
     if (!ctx) return;
 
@@ -566,7 +772,7 @@ export class MatchManager {
       socket,
       payload.roomCode,
       payload.sessionToken,
-      "SOLVING"
+      ["SOLVING"]
     );
     if (!ctx) return;
 
@@ -576,8 +782,6 @@ export class MatchManager {
       ? Number(nowNs - participant.solveStartedNs) / 1_000_000
       : 0;
 
-    // Server-authoritative time bounding: accept client monotonic performance.now()
-    // delta when within realistic RTT tolerance; otherwise enforce server monotonic clock.
     const clientMs = payload.clientSolveMs;
     let verifiedRawMs = Math.max(50, Math.round(serverSolveMs));
     if (
@@ -599,18 +803,148 @@ export class MatchManager {
     participant.rawTimeMs = verifiedRawMs;
     participant.penalty = penalty;
     participant.finalTimeMs = finalTimeMs;
-    participant.status = "FINISHED";
 
+    if (room.mode === "RANKED" && penalty !== "DNF") {
+      participant.status = "VERIFYING_SOLVED";
+      this.io.to(participant.socketId).emit("match:finished_ack", {
+        roomCode: room.roomCode,
+        roundNumber: room.roundNumber,
+        rawTimeMs: verifiedRawMs,
+        penalty,
+        finalTimeMs,
+        pendingSolvedVerification: true,
+      });
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    participant.status = "FINISHED";
     this.io.to(participant.socketId).emit("match:finished_ack", {
       roomCode: room.roomCode,
       roundNumber: room.roundNumber,
       rawTimeMs: verifiedRawMs,
       penalty,
       finalTimeMs,
+      pendingSolvedVerification: false,
     });
 
     this.broadcastRoomState(room);
     void this.checkRoundComplete(room);
+  }
+
+  async stageOrSaveEvidence(input: {
+    roomCode?: string;
+    matchId?: string;
+    sessionToken: string;
+    preSolveImg?: string | null;
+    atStopImg?: string | null;
+    postSolveImg?: string | null;
+    clipDataUrl?: string | null;
+    motionScore?: number | null;
+    warnings?: string[];
+  }): Promise<{ ok: boolean; error?: string }> {
+    const token = input.sessionToken?.trim();
+    if (!token) return { ok: false, error: "Missing sessionToken" };
+
+    // 1. Check active room first
+    if (input.roomCode) {
+      const room = this.rooms.get(input.roomCode.trim().toUpperCase());
+      if (room) {
+        const participant = room.participants.find((p) => p.sessionToken === token);
+        if (participant) {
+          if (room.matchId) {
+            await this.upsertEvidenceRecord(room.matchId, participant.playerId, input);
+            return { ok: true };
+          }
+          participant.evidence = {
+            preSolveImg: input.preSolveImg ?? participant.evidence?.preSolveImg ?? null,
+            atStopImg: input.atStopImg ?? participant.evidence?.atStopImg ?? null,
+            postSolveImg: input.postSolveImg ?? participant.evidence?.postSolveImg ?? null,
+            clipDataUrl: input.clipDataUrl ?? participant.evidence?.clipDataUrl ?? null,
+            motionScore:
+              typeof input.motionScore === "number"
+                ? input.motionScore
+                : participant.evidence?.motionScore ?? null,
+            warnings: input.warnings ?? participant.evidence?.warnings ?? [],
+          };
+          return { ok: true };
+        }
+      }
+    }
+
+    // 2. Fallback to recently completed match cache (e.g., clip uploaded right after round finished)
+    const cached = this.completedTokens.get(token);
+    if (cached) {
+      await this.upsertEvidenceRecord(cached.matchId, cached.playerId, input);
+      return { ok: true };
+    }
+
+    return { ok: false, error: "Invalid or expired match evidence session" };
+  }
+
+  private async upsertEvidenceRecord(
+    matchId: string,
+    playerId: string,
+    input: StagedEvidence
+  ): Promise<void> {
+    const existing = await prisma.matchEvidence.findUnique({
+      where: { matchId_playerId: { matchId, playerId } },
+    });
+
+    await prisma.matchEvidence.upsert({
+      where: { matchId_playerId: { matchId, playerId } },
+      update: {
+        preSolveImg: input.preSolveImg ?? existing?.preSolveImg ?? null,
+        atStopImg: input.atStopImg ?? existing?.atStopImg ?? null,
+        postSolveImg: input.postSolveImg ?? existing?.postSolveImg ?? null,
+        clipDataUrl: input.clipDataUrl ?? existing?.clipDataUrl ?? null,
+        motionScore:
+          typeof input.motionScore === "number"
+            ? input.motionScore
+            : existing?.motionScore ?? null,
+        warningsJson: input.warnings
+          ? JSON.stringify(input.warnings)
+          : existing?.warningsJson ?? null,
+      },
+      create: {
+        matchId,
+        playerId,
+        preSolveImg: input.preSolveImg ?? null,
+        atStopImg: input.atStopImg ?? null,
+        postSolveImg: input.postSolveImg ?? null,
+        clipDataUrl: input.clipDataUrl ?? null,
+        motionScore: typeof input.motionScore === "number" ? input.motionScore : null,
+        warningsJson: input.warnings ? JSON.stringify(input.warnings) : null,
+      },
+    });
+  }
+
+  private async getRecentPlayerTimes(playerId: string): Promise<number[]> {
+    const recent = await prisma.match.findMany({
+      where: {
+        OR: [{ player1Id: playerId }, { player2Id: playerId }],
+      },
+      orderBy: { createdAt: "desc" },
+      take: 10,
+      select: {
+        player1Id: true,
+        player1RawMs: true,
+        player1Penalty: true,
+        player2RawMs: true,
+        player2Penalty: true,
+      },
+    });
+
+    const times: number[] = [];
+    for (const m of recent) {
+      const isP1 = m.player1Id === playerId;
+      const raw = isP1 ? m.player1RawMs : m.player2RawMs;
+      const pen = isP1 ? m.player1Penalty : m.player2Penalty;
+      if (raw !== null && pen !== "DNF") {
+        times.push(raw);
+      }
+    }
+    return times;
   }
 
   private async checkRoundComplete(room: RoomState): Promise<void> {
@@ -646,9 +980,34 @@ export class MatchManager {
     }
 
     try {
-      const [dbP1, dbP2] = await Promise.all([
+      const [dbP1, dbP2, p1History, p2History] = await Promise.all([
         prisma.player.findUniqueOrThrow({ where: { id: p1.playerId } }),
         prisma.player.findUniqueOrThrow({ where: { id: p2.playerId } }),
+        this.getRecentPlayerTimes(p1.playerId),
+        this.getRecentPlayerTimes(p2.playerId),
+      ]);
+
+      const anomaly = evaluateMatchAnomaly([
+        {
+          playerId: p1.playerId,
+          username: dbP1.username,
+          elo: dbP1.elo,
+          rawTimeMs: p1.rawTimeMs,
+          penalty: p1.penalty,
+          recentValidTimesMs: p1History,
+          integrityWarnings: p1.integrityWarnings,
+          integrityStatus: p1.integrityStatus,
+        },
+        {
+          playerId: p2.playerId,
+          username: dbP2.username,
+          elo: dbP2.elo,
+          rawTimeMs: p2.rawTimeMs,
+          penalty: p2.penalty,
+          recentValidTimesMs: p2History,
+          integrityWarnings: p2.integrityWarnings,
+          integrityStatus: p2.integrityStatus,
+        },
       ]);
 
       const eloOutcome = calculateElo(dbP1.elo, dbP2.elo, score1);
@@ -664,7 +1023,9 @@ export class MatchManager {
           ? p2.finalTimeMs
           : dbP2.bestTimeMs;
 
-      await prisma.$transaction([
+      const flagReason = anomaly.flagged ? anomaly.reasons.join("; ") : null;
+
+      const [, , createdMatch] = await prisma.$transaction([
         prisma.player.update({
           where: { id: dbP1.id },
           data: {
@@ -689,24 +1050,47 @@ export class MatchManager {
           data: {
             roomCode: room.roomCode,
             roundNumber: room.roundNumber,
+            mode: room.mode,
             scramble: room.scramble ?? "",
             player1Id: dbP1.id,
             player2Id: dbP2.id,
             player1RawMs: p1.rawTimeMs,
             player1Penalty: p1.penalty ?? "NONE",
             player1FinalMs: p1.finalTimeMs,
+            player1Integrity: p1.integrityStatus,
             player2RawMs: p2.rawTimeMs,
             player2Penalty: p2.penalty ?? "NONE",
             player2FinalMs: p2.finalTimeMs,
+            player2Integrity: p2.integrityStatus,
             winnerId,
             player1EloBefore: dbP1.elo,
             player1EloAfter: eloOutcome.player1New,
             player2EloBefore: dbP2.elo,
             player2EloAfter: eloOutcome.player2New,
-            status: "COMPLETED",
+            status: anomaly.flagged ? "FLAGGED" : "COMPLETED",
+            flagged: anomaly.flagged,
+            flagReason,
           },
         }),
       ]);
+
+      room.matchId = createdMatch.id;
+      room.flagged = anomaly.flagged;
+      room.flagReason = flagReason;
+
+      for (const p of [p1, p2]) {
+        if (p.sessionToken) {
+          const tok = p.sessionToken;
+          this.completedTokens.set(tok, {
+            matchId: createdMatch.id,
+            playerId: p.playerId,
+          });
+          setTimeout(() => this.completedTokens.delete(tok), 10 * 60 * 1000);
+        }
+        if (p.evidence) {
+          await this.upsertEvidenceRecord(createdMatch.id, p.playerId, p.evidence);
+        }
+      }
 
       p1.eloBefore = dbP1.elo;
       p1.eloAfter = eloOutcome.player1New;
@@ -782,7 +1166,6 @@ export class MatchManager {
     const leaving = room.participants[idx];
     this.clearParticipantTimers(leaving);
 
-    // If round is actively in progress and leaving player hadn't finished, auto-DNF them
     if (room.phase === "ACTIVE" && leaving.status !== "FINISHED") {
       leaving.connected = false;
       leaving.penalty = "DNF";
@@ -796,10 +1179,13 @@ export class MatchManager {
         this.rooms.delete(code);
       } else {
         room.phase = "WAITING_OPPONENT";
+        room.matchId = null;
         room.scramble = null;
         room.cubeState = null;
         room.winnerId = null;
         room.isDraw = false;
+        room.flagged = false;
+        room.flagReason = null;
         for (const p of room.participants) {
           this.clearParticipantTimers(p);
           p.status = "WAITING";
@@ -869,6 +1255,7 @@ export class MatchManager {
         this.rooms.delete(code);
       } else if (currentRoom.phase !== "COMPLETED") {
         currentRoom.phase = "WAITING_OPPONENT";
+        currentRoom.matchId = null;
         currentRoom.scramble = null;
         currentRoom.cubeState = null;
         for (const p of currentRoom.participants) {
@@ -879,4 +1266,14 @@ export class MatchManager {
       }
     }, DISCONNECT_GRACE_MS);
   }
+}
+
+export function getMatchManager(): MatchManager | undefined {
+  return (globalThis as unknown as { __cubeDuelManager?: MatchManager })
+    .__cubeDuelManager;
+}
+
+export function setMatchManager(manager: MatchManager): void {
+  (globalThis as unknown as { __cubeDuelManager?: MatchManager })
+    .__cubeDuelManager = manager;
 }

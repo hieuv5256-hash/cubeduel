@@ -179,6 +179,52 @@ export function applyScramble(scramble: string): CubeState {
   return cube;
 }
 
+export const FACE_ORDER: FaceKey[] = ["U", "R", "F", "D", "L", "B"];
+
+/**
+ * Compares a scanned 54-sticker cube state against an expected CubeState.
+ * Returns mismatched faces so the UI can highlight which face needs rescanning.
+ */
+export function compareCubeStates(
+  scanned: CubeState | null | undefined,
+  expected: CubeState
+): { matches: boolean; mismatchedFaces: FaceKey[]; mismatchedStickers: number } {
+  if (!scanned) {
+    return {
+      matches: false,
+      mismatchedFaces: [...FACE_ORDER],
+      mismatchedStickers: 54,
+    };
+  }
+
+  const mismatchedFaces: FaceKey[] = [];
+  let mismatchedStickers = 0;
+
+  for (const face of FACE_ORDER) {
+    const a = scanned[face];
+    const b = expected[face];
+    if (!Array.isArray(a) || a.length !== 9) {
+      mismatchedFaces.push(face);
+      mismatchedStickers += 9;
+      continue;
+    }
+    let faceDiff = 0;
+    for (let i = 0; i < 9; i++) {
+      if (a[i] !== b[i]) faceDiff++;
+    }
+    if (faceDiff > 0) {
+      mismatchedFaces.push(face);
+      mismatchedStickers += faceDiff;
+    }
+  }
+
+  return {
+    matches: mismatchedFaces.length === 0,
+    mismatchedFaces,
+    mismatchedStickers,
+  };
+}
+
 export function formatSolveTime(
   ms: number | null | undefined,
   penalty: Penalty | string | null = "NONE"

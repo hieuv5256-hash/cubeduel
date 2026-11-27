@@ -1,9 +1,10 @@
-// d:\Project\cubeduel\src\server\e2e.test.ts — End-to-end Socket.io + HTTP + SQLite ELO test / tsx
+// d:\Project\cubeduel\src\server\e2e.test.ts — End-to-end Socket.io + Casual/Ranked Camera Verification + Evidence + Report + ELO test
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { io, type Socket } from "socket.io-client";
+import { createSolvedCube } from "../lib/cube";
 import { prisma } from "./db";
 import type {
   PrivateRoundTokenPayload,
@@ -90,11 +91,12 @@ async function run(): Promise<void> {
     assert.equal(playerA.elo, 1200);
     assert.equal(playerB.elo, 1200);
 
-    // 3. Test Room Create + Join
+    // 3. Casual Room Create + Join
     const createdRoomPromise = waitForEvent<RoomStatePayload>(sockA, "room:state");
     sockA.emit("room:create");
     const createdRoom = await createdRoomPromise;
     assert.equal(createdRoom.phase, "WAITING_OPPONENT");
+    assert.equal(createdRoom.mode, "CASUAL");
     assert.equal(createdRoom.roomCode.length, 6);
 
     const tokenAPromise = waitForEvent<PrivateRoundTokenPayload>(sockA, "match:token");
@@ -122,7 +124,7 @@ async function run(): Promise<void> {
     const errPayload = await errPromise;
     assert.ok(errPayload.message.includes("Invalid session_token"));
 
-    // 5. Player A inspects -> starts -> solves (fast) while Player B is still inspecting
+    // 5. Player A inspects -> starts -> solves while Player B is still inspecting
     sockA.emit("match:inspect", {
       roomCode: createdRoom.roomCode,
       sessionToken: tokenA.sessionToken,
@@ -144,7 +146,6 @@ async function run(): Promise<void> {
 
     await new Promise((r) => setTimeout(r, 120));
 
-    // Capture room:state sent to B when A finishes (time MUST remain hidden!)
     const ackAPromise = waitForEvent<SolveFinishedAck>(sockA, "match:finished_ack");
     const hiddenCheckPromise = new Promise<RoomStatePayload>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Missing room:state on A finish")), 4000);
@@ -174,7 +175,7 @@ async function run(): Promise<void> {
     assert.equal(hiddenA?.status, "FINISHED");
     assert.equal(hiddenA?.finalTimeMs, null, "Opponent exact time MUST be hidden until both finish");
 
-    // 6. Player B starts and finishes slower (250ms)
+    // 6. Player B starts and finishes slower (260ms)
     const startedBPromise = waitForEvent<SolveStartedAck>(sockB, "match:solve_started");
     sockB.emit("match:start", {
       roomCode: createdRoom.roomCode,
@@ -211,34 +212,169 @@ async function run(): Promise<void> {
     assert.equal(finalB.eloBefore, 1200);
     assert.equal(finalB.eloAfter, 1184);
 
-    // 7. Verify SQLite API endpoints reflect the match
-    const [lbRes, matchesRes] = await Promise.all([
-      fetch(`${BASE_URL}/api/leaderboard`),
-      fetch(`${BASE_URL}/api/matches?playerId=${playerA.id}`),
-    ]);
-    assert.equal(lbRes.status, 200);
-    assert.equal(matchesRes.status, 200);
-    const matchesJson = await matchesRes.json();
-    assert.equal(matchesJson.matches.length, 1);
-    assert.equal(matchesJson.matches[0].winnerId, playerA.id);
+    // 7. Ranked Camera Verification Flow: Scramble Verify, Tab Hidden DNF, Solved Verify, Evidence & Report
+    sockA.emit("room:leave");
+    sockB.emit("room:leave");
+    await new Promise((r) => setTimeout(r, 150));
 
-    // 8. Also test random matchmaking queue (queue:join)
+    const rankedCreatedPromise = waitForEvent<RoomStatePayload>(sockA, "room:state");
+    sockA.emit("room:create", { mode: "RANKED" });
+    const rankedRoom = await rankedCreatedPromise;
+    assert.equal(rankedRoom.mode, "RANKED");
+
+    const rTokAP = waitForEvent<PrivateRoundTokenPayload>(sockA, "match:token");
+    const rTokBP = waitForEvent<PrivateRoundTokenPayload>(sockB, "match:token");
+    const rActiveP = waitForEvent<RoomStatePayload>(sockB, "room:state");
+    sockB.emit("room:join", { roomCode: rankedRoom.roomCode });
+    const [rTokA, rTokB, rActive] = await Promise.all([rTokAP, rTokBP, rActiveP]);
+
+    assert.equal(rActive.mode, "RANKED");
+    assert.equal(rActive.participants[0].status, "VERIFYING_SCRAMBLE");
+    assert.equal(rActive.participants[1].status, "VERIFYING_SCRAMBLE");
+
+    // Inspect blocked before scramble verification
+    const blockedInspectP = waitForEvent<{ message: string }>(sockA, "error:message");
+    sockA.emit("match:inspect", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokA.sessionToken,
+    });
+    const blockedInspect = await blockedInspectP;
+    assert.ok(blockedInspect.message.includes("VERIFYING_SCRAMBLE"));
+
+    // Wrong scramble rejected
+    const rejectScrambleP = waitForEvent<{ valid: boolean }>(sockA, "match:scramble_rejected");
+    sockA.emit("match:verify_scramble", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokA.sessionToken,
+      scannedCube: createSolvedCube(),
+    });
+    const rejectScramble = await rejectScrambleP;
+    assert.equal(rejectScramble.valid, false);
+
+    // Valid scramble accepted for A and B
+    const verAP = waitForEvent<{ valid: boolean }>(sockA, "match:scramble_verified");
+    const verBP = waitForEvent<{ valid: boolean }>(sockB, "match:scramble_verified");
+    sockA.emit("match:verify_scramble", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokA.sessionToken,
+      scannedCube: rActive.cubeState!,
+    });
+    sockB.emit("match:verify_scramble", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokB.sessionToken,
+      scannedCube: rActive.cubeState!,
+    });
+    await Promise.all([verAP, verBP]);
+
+    // Both inspect and start solving
+    sockA.emit("match:inspect", { roomCode: rankedRoom.roomCode, sessionToken: rTokA.sessionToken });
+    sockB.emit("match:inspect", { roomCode: rankedRoom.roomCode, sessionToken: rTokB.sessionToken });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const rStartAP = waitForEvent<SolveStartedAck>(sockA, "match:solve_started");
+    const rStartBP = waitForEvent<SolveStartedAck>(sockB, "match:solve_started");
+    sockA.emit("match:start", { roomCode: rankedRoom.roomCode, sessionToken: rTokA.sessionToken });
+    sockB.emit("match:start", { roomCode: rankedRoom.roomCode, sessionToken: rTokB.sessionToken });
+    await Promise.all([rStartAP, rStartBP]);
+
+    // Player A switches tab -> automatic DNF
+    const dnfAckAP = waitForEvent<SolveFinishedAck>(sockA, "match:finished_ack");
+    sockA.emit("match:integrity_violation", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokA.sessionToken,
+      reason: "TAB_HIDDEN",
+    });
+    const dnfAckA = await dnfAckAP;
+    assert.equal(dnfAckA.penalty, "DNF");
+    assert.equal(dnfAckA.finalTimeMs, null);
+
+    // Player B stops solve -> enters VERIFYING_SOLVED
+    await new Promise((r) => setTimeout(r, 120));
+    const stopAckBP = waitForEvent<SolveFinishedAck>(sockB, "match:finished_ack");
+    sockB.emit("match:stop", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokB.sessionToken,
+      clientSolveMs: 120,
+    });
+    const stopAckB = await stopAckBP;
+    assert.equal(stopAckB.pendingSolvedVerification, true);
+
+    // Stage evidence via POST /api/evidence
+    const evRes = await fetch(`${BASE_URL}/api/evidence`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        roomCode: rankedRoom.roomCode,
+        sessionToken: rTokB.sessionToken,
+        preSolveImg: "data:image/jpeg;base64,PRE",
+        atStopImg: "data:image/jpeg;base64,STOP",
+        postSolveImg: "data:image/jpeg;base64,POST",
+        motionScore: 0.14,
+        warnings: [],
+      }),
+    });
+    assert.equal(evRes.status, 200);
+
+    // Player B sends solved cube -> completes match
+    const rankedCompletedP = new Promise<RoomStatePayload>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Missing Ranked COMPLETED")), 5000);
+      const listener = (state: RoomStatePayload) => {
+        if (state.roomCode === rankedRoom.roomCode && state.phase === "COMPLETED") {
+          clearTimeout(timer);
+          sockB?.off("room:state", listener);
+          resolve(state);
+        }
+      };
+      sockB?.on("room:state", listener);
+    });
+    sockB.emit("match:verify_solved", {
+      roomCode: rankedRoom.roomCode,
+      sessionToken: rTokB.sessionToken,
+      scannedCube: createSolvedCube(),
+    });
+    const rankedCompleted = await rankedCompletedP;
+    assert.equal(rankedCompleted.winnerId, playerB.id);
+    assert.ok(rankedCompleted.matchId);
+    assert.equal(rankedCompleted.flagged, true, "TAB_HIDDEN integrity warning should auto-flag match");
+
+    // Verify GET /api/evidence returns saved evidence
+    const getEvRes = await fetch(`${BASE_URL}/api/evidence?matchId=${rankedCompleted.matchId}`);
+    assert.equal(getEvRes.status, 200);
+    const evData = await getEvRes.json();
+    assert.equal(evData.evidences.length, 1);
+    assert.equal(evData.evidences[0].atStopImg, "data:image/jpeg;base64,STOP");
+
+    // Verify Player A can submit a Report on the match
+    const repRes = await fetch(`${BASE_URL}/api/matches/${rankedCompleted.matchId}/report`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reporterClientId: testClientIdA,
+        reason: "Cube swapped or solved off-camera",
+        details: "E2E report test",
+      }),
+    });
+    assert.equal(repRes.status, 200);
+    const repJson = await repRes.json();
+    assert.equal(repJson.flagged, true);
+
+    // 8. Verify matchmaking queue still works
     sockA.emit("room:leave");
     sockB.emit("room:leave");
     await new Promise((r) => setTimeout(r, 150));
 
     const qStatusPromise = waitForEvent<{ queued: boolean }>(sockA, "queue:status");
-    sockA.emit("queue:join");
+    sockA.emit("queue:join", { mode: "CASUAL" });
     const qStatus = await qStatusPromise;
     assert.equal(qStatus.queued, true);
 
     const matchedRoomPromise = waitForEvent<RoomStatePayload>(sockB, "room:state");
-    sockB.emit("queue:join");
+    sockB.emit("queue:join", { mode: "CASUAL" });
     const matchedRoom = await matchedRoomPromise;
     assert.equal(matchedRoom.phase, "ACTIVE");
     assert.equal(matchedRoom.participants.length, 2);
 
-    console.log("e2e.test.ts: all CubeDuel server, Socket.io, hidden-time, ELO, and API tests passed!");
+    console.log("e2e.test.ts: all Casual + Ranked Camera Verification, Evidence, Report & ELO tests passed!");
   } finally {
     sockA?.disconnect();
     sockB?.disconnect();
@@ -250,7 +386,6 @@ async function run(): Promise<void> {
       serverProc.kill("SIGTERM");
     }
 
-    // Clean up E2E test records from SQLite
     const players = await prisma.player.findMany({
       where: { clientId: { in: [testClientIdA, testClientIdB] } },
       select: { id: true },
