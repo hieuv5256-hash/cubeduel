@@ -1,0 +1,20 @@
+# d:\Project\cubeduel\render.yaml — Render Free Blueprint (Node.js + Socket.io + Free PostgreSQL)
+services:
+  - type: web
+    name: cubeduel
+    runtime: node
+    plan: free
+    healthCheckPath: /api/health
+    buildCommand: npm install --include=dev && npm run build:render
+    startCommand: npm run start:render
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cubeduel-db
+          property: connectionString
+
+databases:
+  - name: cubeduel-db
+    plan: free

@@ -1,7 +1,8 @@
 ﻿node_modules/
 .next/
-out/
-build/
+prisma/dev.db
+prisma/dev.db-journal
 .env
-.env.local
-*.tsbuildinfo
+.env*.local
+*.log
+tsconfig.tsbuildinfo
