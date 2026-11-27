@@ -1,7 +1,7 @@
-// d:\Project\cubeduel\src\components\CameraVerification.tsx — Calibration, 6-face scanner & Evidence/Report modal
+// d:\Project\cubeduel\src\components\CameraVerification.tsx — Auto-capture Calibration, 6-face Scanner & Evidence/Report modal
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Camera,
@@ -10,12 +10,15 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Video,
   X,
 } from "lucide-react";
+import { playBeep } from "@/lib/audio";
 import {
   classifyGridStickers,
   GRID_BOX_WIDTH_RATIO,
+  labDistance,
   listCameraDevices,
   openVerifiedCameraStream,
   rgbToLab,
@@ -24,7 +27,7 @@ import {
   type CameraDeviceOption,
   type CubeCalibrationMap,
 } from "@/lib/cameraVision";
-import { createSolvedCube, FACE_COLORS, FACE_ORDER } from "@/lib/cube";
+import { FACE_COLORS, FACE_ORDER } from "@/lib/cube";
 import type {
   CubeState,
   FaceKey,
@@ -110,6 +113,7 @@ export function CameraSetupPanel({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [loadingCam, setLoadingCam] = useState(false);
 
+  const [autoCalibrate, setAutoCalibrate] = useState(true);
   const [calibratingIdx, setCalibratingIdx] = useState<number>(0);
   const [draftCalibration, setDraftCalibration] = useState<
     Partial<CubeCalibrationMap>
@@ -120,6 +124,26 @@ export function CameraSetupPanel({
   const [liveGridStickers, setLiveGridStickers] = useState<FaceKey[] | null>(
     null
   );
+  const [holdProgress, setHoldProgress] = useState(0);
+  const [autoCalibHint, setAutoCalibHint] = useState<string>(
+    "Move the target center sticker into the yellow box and hold still"
+  );
+
+  // Refs for stable auto-calibration sampling
+  const prevRgbRef = useRef<[number, number, number] | null>(null);
+  const steadyCountRef = useRef(0);
+  const sawMotionSinceStepRef = useRef(false);
+  const cooldownUntilRef = useRef(0);
+  const calibratingIdxRef = useRef(0);
+  const draftCalibRef = useRef<Partial<CubeCalibrationMap>>(calibration ?? {});
+
+  useEffect(() => {
+    calibratingIdxRef.current = calibratingIdx;
+  }, [calibratingIdx]);
+
+  useEffect(() => {
+    draftCalibRef.current = draftCalibration;
+  }, [draftCalibration]);
 
   const refreshDevices = async () => {
     const list = await listCameraDevices();
@@ -139,7 +163,38 @@ export function CameraSetupPanel({
     }
   }, [stream]);
 
-  // Sample live video center pixel + live classified preview when calibrated
+  const captureColorForIndex = useCallback(
+    (idx: number, rgb: [number, number, number]) => {
+      const face = FACE_ORDER[idx];
+      const next: Partial<CubeCalibrationMap> = {
+        ...draftCalibRef.current,
+        [face]: {
+          face,
+          rgb,
+          lab: rgbToLab(rgb[0], rgb[1], rgb[2]),
+        },
+      };
+      draftCalibRef.current = next;
+      setDraftCalibration(next);
+      playBeep(980, 45, 0.04);
+
+      steadyCountRef.current = 0;
+      sawMotionSinceStepRef.current = false;
+      cooldownUntilRef.current = Date.now() + 700;
+      setHoldProgress(0);
+
+      if (idx < FACE_ORDER.length - 1) {
+        setCalibratingIdx(idx + 1);
+      } else {
+        const complete = next as CubeCalibrationMap;
+        saveCalibration(complete);
+        onCalibrationComplete(complete);
+      }
+    },
+    [onCalibrationComplete]
+  );
+
+  // Sample live video center pixel + auto-capture steady distinct colors
   useEffect(() => {
     if (!stream) return;
     const id = window.setInterval(() => {
@@ -150,19 +205,89 @@ export function CameraSetupPanel({
       }
       const grid = sampleGridRgbFromVideo(v, canvasRef.current);
       if (!grid) return;
-      setLiveCenterRgb(grid[4]);
+
+      const rgb = grid[4];
+      setLiveCenterRgb(rgb);
 
       const activeMap =
-        Object.keys(draftCalibration).length === 6
-          ? (draftCalibration as CubeCalibrationMap)
+        Object.keys(draftCalibRef.current).length === 6
+          ? (draftCalibRef.current as CubeCalibrationMap)
           : calibration;
       if (activeMap) {
         setLiveGridStickers(classifyGridStickers(grid, activeMap));
       }
+
+      if (!autoCalibrate || Date.now() < cooldownUntilRef.current) {
+        setHoldProgress(0);
+        prevRgbRef.current = rgb;
+        return;
+      }
+
+      const prev = prevRgbRef.current;
+      prevRgbRef.current = rgb;
+      if (!prev) return;
+
+      const frameDelta = Math.hypot(
+        rgb[0] - prev[0],
+        rgb[1] - prev[1],
+        rgb[2] - prev[2]
+      );
+
+      if (frameDelta > 10) {
+        sawMotionSinceStepRef.current = true;
+        steadyCountRef.current = 0;
+        setHoldProgress(0);
+        setAutoCalibHint("Hold cube still to lock color...");
+        return;
+      }
+
+      const idx = calibratingIdxRef.current;
+      const target = FACE_ORDER[idx];
+      const currentLab = rgbToLab(rgb[0], rgb[1], rgb[2]);
+
+      // Avoid auto-capturing dark/empty background on step 1 (White) or repeating an already-sampled face
+      if (idx === 0 && currentLab.L < 48) {
+        steadyCountRef.current = 0;
+        setHoldProgress(0);
+        setAutoCalibHint("Place bright White center sticker in the yellow box");
+        return;
+      }
+
+      const capturedEarlier = FACE_ORDER.slice(0, idx)
+        .map((f) => draftCalibRef.current[f]?.lab)
+        .filter(Boolean);
+      const tooCloseToPrevious = capturedEarlier.some(
+        (lab) => lab && labDistance(currentLab, lab) < 16
+      );
+
+      if (tooCloseToPrevious) {
+        steadyCountRef.current = 0;
+        setHoldProgress(0);
+        setAutoCalibHint(
+          `Rotate cube to ${FACE_COLORS[target].label} center (still seeing previous color)`
+        );
+        return;
+      }
+
+      // Require seeing either sticker movement first (for step 0) or distinct new color (for steps 1..5)
+      if (idx === 0 && !sawMotionSinceStepRef.current && currentLab.L < 65) {
+        setAutoCalibHint("Move White sticker into the yellow box...");
+        return;
+      }
+
+      steadyCountRef.current += 1;
+      const needed = 7; // ~1.05s at 150ms interval
+      const pct = Math.min(100, Math.round((steadyCountRef.current / needed) * 100));
+      setHoldProgress(pct);
+      setAutoCalibHint(`Locking ${FACE_COLORS[target].label}... ${pct}%`);
+
+      if (steadyCountRef.current >= needed) {
+        captureColorForIndex(idx, rgb);
+      }
     }, 150);
 
     return () => window.clearInterval(id);
-  }, [calibration, draftCalibration, stream]);
+  }, [autoCalibrate, calibration, captureColorForIndex, stream]);
 
   const handleStartCamera = async (deviceId?: string) => {
     setLoadingCam(true);
@@ -182,31 +307,9 @@ export function CameraSetupPanel({
 
   const targetFace = FACE_ORDER[calibratingIdx];
 
-  const handleCaptureCalibrationColor = () => {
-    if (!stream) return;
-    const rgb = liveCenterRgb;
-    const next: Partial<CubeCalibrationMap> = {
-      ...draftCalibration,
-      [targetFace]: {
-        face: targetFace,
-        rgb,
-        lab: rgbToLab(rgb[0], rgb[1], rgb[2]),
-      },
-    };
-    setDraftCalibration(next);
-
-    if (calibratingIdx < FACE_ORDER.length - 1) {
-      setCalibratingIdx(calibratingIdx + 1);
-    } else {
-      const complete = next as CubeCalibrationMap;
-      saveCalibration(complete);
-      onCalibrationComplete(complete);
-    }
-  };
-
   return (
     <div className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-5">
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="h-5 w-5 text-emerald-400" />
           <div>
@@ -214,19 +317,33 @@ export function CameraSetupPanel({
               Ranked Camera &amp; Color Calibration
             </h3>
             <p className="text-xs text-zinc-400">
-              Virtual cameras (OBS, ManyCam, VirtualCam...) are blocked. Sample all 6 center colors under current lighting.
+              Virtual cameras are blocked. Hold each center sticker in the yellow box — auto-captures in 1s.
             </p>
           </div>
         </div>
-        {onClose && (
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            onClick={() => setAutoCalibrate((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+              autoCalibrate
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-700 bg-zinc-800 text-zinc-400"
+            }`}
           >
-            <X className="h-4 w-4" />
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto-Capture: {autoCalibrate ? "ON" : "OFF"}
           </button>
-        )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       {cameraError && (
@@ -237,7 +354,6 @@ export function CameraSetupPanel({
       )}
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Live Camera Feed + 3x3 Reticle */}
         <div className="lg:col-span-7">
           <div className="relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
             {stream ? (
@@ -249,7 +365,6 @@ export function CameraSetupPanel({
                   autoPlay
                   className="block h-auto w-full"
                 />
-                {/* Centered 3x3 Grid matching GRID_BOX_WIDTH_RATIO */}
                 <div
                   className="pointer-events-none absolute left-1/2 top-1/2 grid -translate-x-1/2 -translate-y-1/2 grid-cols-3 gap-1 rounded-lg border-2 border-emerald-400/80 p-1 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
                   style={{
@@ -337,7 +452,6 @@ export function CameraSetupPanel({
           )}
         </div>
 
-        {/* 6-Color Calibration Steps */}
         <div className="flex flex-col justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 lg:col-span-5">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -353,13 +467,27 @@ export function CameraSetupPanel({
                   {FACE_COLORS[targetFace].label} ({targetFace})
                 </p>
                 <p className="text-xs text-zinc-400">
-                  Put the {FACE_COLORS[targetFace].label} center sticker inside the yellow center box.
+                  Put {FACE_COLORS[targetFace].label} center sticker inside the yellow center box.
                 </p>
               </div>
             </div>
 
+            {autoCalibrate && stream && (
+              <div className="mt-3 space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2.5">
+                <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                  <span>{autoCalibHint}</span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-150"
+                    style={{ width: `${holdProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="mt-3 flex items-center justify-between rounded-lg border border-zinc-800/80 bg-zinc-900/40 px-3 py-2 text-xs">
-              <span className="text-zinc-400">Live Center Sample:</span>
+              <span className="text-zinc-400">Live Center RGB:</span>
               <div className="flex items-center gap-2">
                 <span
                   className="h-5 w-5 rounded border border-white/30"
@@ -381,7 +509,12 @@ export function CameraSetupPanel({
                   <button
                     key={face}
                     type="button"
-                    onClick={() => setCalibratingIdx(idx)}
+                    onClick={() => {
+                      steadyCountRef.current = 0;
+                      sawMotionSinceStepRef.current = false;
+                      setHoldProgress(0);
+                      setCalibratingIdx(idx);
+                    }}
                     className={`flex flex-col items-center gap-1 rounded-lg border p-1.5 text-[11px] ${
                       active
                         ? "border-emerald-400 bg-emerald-500/10"
@@ -408,10 +541,10 @@ export function CameraSetupPanel({
             <button
               type="button"
               disabled={!stream}
-              onClick={handleCaptureCalibrationColor}
+              onClick={() => captureColorForIndex(calibratingIdx, liveCenterRgb)}
               className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
             >
-              Capture {FACE_COLORS[targetFace].label} ({calibratingIdx + 1}/6)
+              Capture Now ({FACE_COLORS[targetFace].label} {calibratingIdx + 1}/6)
             </button>
             {calibration && (
               <p className="flex items-center justify-center gap-1.5 text-xs text-emerald-400">
@@ -450,11 +583,32 @@ export function CubeFaceScanner({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const [autoScan, setAutoScan] = useState(true);
   const [faceIdx, setFaceIdx] = useState(0);
   const [scanned, setScanned] = useState<Partial<CubeState>>({});
   const [liveStickers, setLiveStickers] = useState<FaceKey[]>(
     Array(9).fill("U") as FaceKey[]
   );
+  const [lockProgress, setLockProgress] = useState(0);
+  const [lockStatusText, setLockStatusText] = useState(
+    "Align face in grid — auto-captures when matched"
+  );
+
+  // Refs for stable auto-capture inside timer loop
+  const faceIdxRef = useRef(0);
+  const scannedRef = useRef<Partial<CubeState>>({});
+  const matchStreakRef = useRef(0);
+  const mismatchStreakRef = useRef(0);
+  const prevStickersKeyRef = useRef<string>("");
+  const cooldownUntilRef = useRef(0);
+
+  useEffect(() => {
+    faceIdxRef.current = faceIdx;
+  }, [faceIdx]);
+
+  useEffect(() => {
+    scannedRef.current = scanned;
+  }, [scanned]);
 
   const currentFace = FACE_ORDER[faceIdx];
 
@@ -469,9 +623,51 @@ export function CubeFaceScanner({
   useEffect(() => {
     if (rejectionInfo?.mismatchedFaces?.length) {
       const firstIdx = FACE_ORDER.indexOf(rejectionInfo.mismatchedFaces[0]);
-      if (firstIdx !== -1) setFaceIdx(firstIdx);
+      if (firstIdx !== -1) {
+        matchStreakRef.current = 0;
+        mismatchStreakRef.current = 0;
+        cooldownUntilRef.current = Date.now() + 550;
+        setLockProgress(0);
+        setFaceIdx(firstIdx);
+      }
     }
   }, [rejectionInfo]);
+
+  const commitFaceAndAdvance = useCallback(
+    (idx: number, stickers: FaceKey[]) => {
+      const face = FACE_ORDER[idx];
+      const nextScanned: Partial<CubeState> = {
+        ...scannedRef.current,
+        [face]: [...stickers],
+      };
+      scannedRef.current = nextScanned;
+      setScanned(nextScanned);
+      playBeep(1140, 45, 0.05);
+
+      matchStreakRef.current = 0;
+      mismatchStreakRef.current = 0;
+      prevStickersKeyRef.current = "";
+      cooldownUntilRef.current = Date.now() + 500;
+      setLockProgress(0);
+
+      const nextMissing = FACE_ORDER.findIndex(
+        (f, i) => i > idx && !nextScanned[f]
+      );
+      if (nextMissing !== -1) {
+        setFaceIdx(nextMissing);
+        return;
+      }
+
+      const anyMissing = FACE_ORDER.findIndex((f) => !nextScanned[f]);
+      if (anyMissing !== -1) {
+        setFaceIdx(anyMissing);
+        return;
+      }
+
+      onSubmitCube(nextScanned as CubeState);
+    },
+    [onSubmitCube]
+  );
 
   useEffect(() => {
     if (!stream || !calibration) return;
@@ -483,36 +679,57 @@ export function CubeFaceScanner({
       }
       const gridRgb = sampleGridRgbFromVideo(v, canvasRef.current);
       if (!gridRgb) return;
-      setLiveStickers(classifyGridStickers(gridRgb, calibration));
+      const detected = classifyGridStickers(gridRgb, calibration);
+      setLiveStickers(detected);
+
+      if (!autoScan || Date.now() < cooldownUntilRef.current) {
+        setLockProgress(0);
+        return;
+      }
+
+      const idx = faceIdxRef.current;
+      const face = FACE_ORDER[idx];
+      const expectedFace = expectedCube[face];
+      const key = detected.join("");
+      const exactMatch = detected.every((s, i) => s === expectedFace[i]);
+
+      if (exactMatch) {
+        mismatchStreakRef.current = 0;
+        matchStreakRef.current += 1;
+        const pct = Math.min(100, Math.round((matchStreakRef.current / 3) * 100));
+        setLockProgress(pct);
+        setLockStatusText(`Matched ${face} face — locking (${pct}%)`);
+        if (matchStreakRef.current >= 3) {
+          commitFaceAndAdvance(idx, detected);
+        }
+        return;
+      }
+
+      matchStreakRef.current = 0;
+      // If user holds a steady face with matching center sticker that differs from expected scramble/solved
+      if (detected[4] === face && key === prevStickersKeyRef.current) {
+        mismatchStreakRef.current += 1;
+        const pct = Math.min(
+          100,
+          Math.round((mismatchStreakRef.current / 14) * 100)
+        );
+        setLockProgress(pct);
+        setLockStatusText(
+          `Pattern differs from Target ${face} — hold steady to submit or adjust cube`
+        );
+        if (mismatchStreakRef.current >= 14) {
+          commitFaceAndAdvance(idx, detected);
+        }
+      } else {
+        mismatchStreakRef.current = 0;
+        prevStickersKeyRef.current = key;
+        setLockProgress(0);
+        setLockStatusText(`Align ${face} face to Target ${face}...`);
+      }
     }, 120);
 
     return () => window.clearInterval(id);
-  }, [calibration, stream]);
-
-  const handleCaptureFace = () => {
-    if (!calibration || !stream) return;
-    const nextScanned: Partial<CubeState> = {
-      ...scanned,
-      [currentFace]: [...liveStickers],
-    };
-    setScanned(nextScanned);
-
-    const nextMissing = FACE_ORDER.findIndex(
-      (f, idx) => idx > faceIdx && !nextScanned[f]
-    );
-    if (nextMissing !== -1) {
-      setFaceIdx(nextMissing);
-      return;
-    }
-
-    const anyMissing = FACE_ORDER.findIndex((f) => !nextScanned[f]);
-    if (anyMissing !== -1) {
-      setFaceIdx(anyMissing);
-      return;
-    }
-
-    onSubmitCube(nextScanned as CubeState);
-  };
+  }, [autoScan, calibration, commitFaceAndAdvance, expectedCube, stream]);
 
   const allCaptured = FACE_ORDER.every((f) => Boolean(scanned[f]));
 
@@ -534,13 +751,27 @@ export function CubeFaceScanner({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onNeedRecalibrate}
-          className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
-        >
-          Recalibrate Camera
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAutoScan((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+              autoScan
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-700 bg-zinc-800 text-zinc-400"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto-Scan: {autoScan ? "ON" : "OFF"}
+          </button>
+          <button
+            type="button"
+            onClick={onNeedRecalibrate}
+            className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            Recalibrate
+          </button>
+        </div>
       </div>
 
       {rejectionInfo?.message && (
@@ -616,6 +847,18 @@ export function CubeFaceScanner({
               </div>
             </div>
 
+            {autoScan && (
+              <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5">
+                <p className="text-[11px] text-zinc-300">{lockStatusText}</p>
+                <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-100"
+                    style={{ width: `${lockProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-6 gap-1.5">
               {FACE_ORDER.map((face, idx) => {
                 const captured = Boolean(scanned[face]);
@@ -625,7 +868,12 @@ export function CubeFaceScanner({
                   <button
                     key={face}
                     type="button"
-                    onClick={() => setFaceIdx(idx)}
+                    onClick={() => {
+                      matchStreakRef.current = 0;
+                      mismatchStreakRef.current = 0;
+                      setLockProgress(0);
+                      setFaceIdx(idx);
+                    }}
                     className={`rounded-lg border py-1.5 font-mono text-xs font-semibold transition ${
                       isActive
                         ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
@@ -645,10 +893,10 @@ export function CubeFaceScanner({
             <div className="space-y-2">
               <button
                 type="button"
-                onClick={handleCaptureFace}
+                onClick={() => commitFaceAndAdvance(faceIdx, liveStickers)}
                 className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400"
               >
-                Capture {currentFace} Face ({faceIdx + 1}/6)
+                Capture {currentFace} Manually ({faceIdx + 1}/6)
               </button>
 
               {allCaptured && (
